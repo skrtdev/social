@@ -6,7 +6,7 @@ import json as jsonlib
 
 from typer.testing import CliRunner
 
-from social_cli import facebook, instagram, linkedin, main, reddit, x
+from social_cli import facebook, instagram, linkedin, main, reddit, threads, x
 from tests.conftest import FakeResponse
 
 runner = CliRunner()
@@ -17,6 +17,7 @@ def test_root_shows_subcommands():
     assert result.exit_code == 0
     assert "x" in result.stdout
     assert "instagram" in result.stdout
+    assert "threads" in result.stdout
     assert "facebook" in result.stdout
     assert "linkedin" in result.stdout
     assert "reddit" in result.stdout
@@ -78,6 +79,39 @@ def test_instagram_post_table(monkeypatch):
     assert result.exit_code == 0, result.stdout
     assert "ABC" in result.stdout
     assert "cap" in result.stdout
+
+
+def test_threads_profile_json(monkeypatch):
+    monkeypatch.setattr(
+        threads,
+        "profile",
+        lambda username: {
+            "username": username.lstrip("@"),
+            "followers": 10,
+            "recent_threads": [],
+        },
+    )
+    result = runner.invoke(main.app, ["threads", "profile", "@alice", "--json"])
+    assert result.exit_code == 0, result.stdout
+    data = jsonlib.loads(result.stdout)
+    assert data["username"] == "alice"
+    assert data["followers"] == 10
+
+
+def test_threads_posts_passes_limit(monkeypatch):
+    captured = {}
+
+    def fake_posts(username, *, limit):
+        captured["username"] = username
+        captured["limit"] = limit
+        return {"username": username, "count": 0, "threads": []}
+
+    monkeypatch.setattr(threads, "posts", fake_posts)
+    result = runner.invoke(
+        main.app, ["threads", "posts", "alice", "--limit", "3", "--json"]
+    )
+    assert result.exit_code == 0, result.stdout
+    assert captured == {"username": "alice", "limit": 3}
 
 
 def test_facebook_profile_handles_404(monkeypatch):

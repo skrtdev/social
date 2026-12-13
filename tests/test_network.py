@@ -1,4 +1,4 @@
-"""Real-network smoke tests against live X, Instagram, Facebook, LinkedIn, and Reddit endpoints.
+"""Real-network smoke tests against live X, Instagram, Threads, Facebook, LinkedIn, and Reddit endpoints.
 
 Opt-in only. Run with:
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from social_cli import facebook, instagram, linkedin, reddit, x
+from social_cli import facebook, instagram, linkedin, reddit, threads, x
 from social_cli.http import FetchError
 
 pytestmark = pytest.mark.network
@@ -97,6 +97,32 @@ def test_instagram_post_live(ig_profile_data):
     # Either LD+JSON (richer, int counts) or OG fallback (string counts).
     assert data["source"] in {"ld+json", "og"}
     assert "likes" in data and "comments" in data
+
+
+# ---------------------------------------------------------------- Threads
+
+
+def test_threads_profile_live():
+    try:
+        data = threads.profile("threads")
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["username"] == "threads"
+    assert data["is_verified"] is True
+    assert isinstance(data["followers"], int)
+    assert data["followers"] > 100_000
+    assert isinstance(data["recent_threads"], list)
+
+
+def test_threads_post_live():
+    try:
+        data = threads.post("https://www.threads.com/@threads/post/DCkkKl_OGb1")
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["code"] == "DCkkKl_OGb1"
+    assert (data["author"] or {}).get("username") == "threads"
+    assert "soup season" in (data["text"] or "").lower()
+    assert "like_count" in data and "reply_count" in data
 
 
 # ---------------------------------------------------------------- Facebook

@@ -1,8 +1,8 @@
 # social
 
 A small Python CLI to fetch public profile, post, business, search, and job
-info from **X / Twitter**, **Instagram**, **Facebook**, **LinkedIn**, and
-**Reddit**. Built with [typer](https://typer.tiangolo.com/) and
+info from **X / Twitter**, **Instagram**, **Threads**, **Facebook**,
+**LinkedIn**, and **Reddit**. Built with [typer](https://typer.tiangolo.com/) and
 [curl_cffi](https://github.com/yifeikong/curl_cffi) (impersonates a real Chrome
 to slip past basic anti-bot filters).
 
@@ -54,6 +54,16 @@ social instagram profile instagram
 social instagram post DYkrf_cS9-t        # bare shortcode
 social instagram post https://www.instagram.com/p/DYkrf_cS9-t/
 
+# Threads
+social threads profile zuck
+social threads post DCkkKl_OGb1
+social threads post https://www.threads.com/@threads/post/DCkkKl_OGb1
+social threads posts threads --limit 12
+social threads replies zuck
+social threads media instagram
+social threads reposts threads
+social threads search "meta ai" --limit 10
+
 # Facebook
 social facebook profile zuck
 social facebook post https://www.facebook.com/zuck/posts/...
@@ -103,6 +113,13 @@ reels apart from feed posts), accessibility captions.
 falls back to OpenGraph metadata (which is what IG currently serves to
 logged-out scrapers, as of the time of writing).
 
+**Threads profiles and posts** — web-rendered Relay payloads with profile bio,
+follower count, verification/private flags, profile images, recent threads,
+replies/media/reposts tabs, post text, author, reply/repost/quote counts,
+image/video/carousel media, link previews, and quoted/reposted post details
+when rendered. Falls back to OpenGraph metadata if the richer payload is
+missing.
+
 **Facebook** — OpenGraph metadata on profile/post pages with grouped
 `og:image` / `og:video` variants (each with its own `width` / `height` / `type`).
 Plus scraped page feeds: `photos` returns recent photos with CDN URLs +
@@ -145,6 +162,10 @@ These are all unauthenticated, public-only paths:
 - **X** rate-limits the syndication endpoint aggressively per-IP.
 - **Instagram** sometimes serves `_a=1` JSON, sometimes only OpenGraph; both
   paths are supported.
+- **Threads** redirects legacy `threads.net` URLs to `threads.com` and exposes
+  only the first logged-out server-rendered batch for profile tabs/search.
+  Official Threads API access requires OAuth and is oriented around connected
+  account data, not arbitrary public profiles.
 - **Facebook** gates the post feed and most reactions behind login.
 - **LinkedIn** gates most non-job data behind sign-in. Jobs are the richest
   logged-out surface; profiles, businesses, posts, and search return whatever
@@ -153,9 +174,9 @@ These are all unauthenticated, public-only paths:
   some networks/IPs and under volume; private, quarantined, or gated
   communities can also fail or return thinner payloads.
 
-For real volume or richer fields (private accounts, full timelines, native
-MP4 URLs on FB videos, authenticated Reddit actions), use the official APIs
-with a token.
+For real volume or richer fields (private accounts, full timelines, official
+Threads account data, native MP4 URLs on FB videos, authenticated Reddit
+actions), use the official APIs with a token.
 
 ## Development
 

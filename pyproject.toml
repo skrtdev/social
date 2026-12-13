@@ -26,7 +26,7 @@ packages = ["social_cli"]
 
 [tool.pytest.ini_options]
 markers = [
-    "network: hits live X/Instagram/Facebook/LinkedIn/Reddit endpoints (opt-in: `pytest -m network`)",
+    "network: hits live X/Instagram/Threads/Facebook/LinkedIn/Reddit endpoints (opt-in: `pytest -m network`)",
 ]
 # By default, exclude network tests from `pytest` runs.
 addopts = "-m 'not network'"

@@ -5,6 +5,8 @@ Layout:
     social x tweet 1734567890123456789
     social instagram profile user
     social instagram post SHORTCODE
+    social threads profile user
+    social threads post SHORTCODE_OR_URL
     social facebook profile some.page
     social facebook post https://www.facebook.com/.../posts/...
     social linkedin profile some-person
@@ -25,18 +27,19 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import facebook, instagram, linkedin, reddit, x
+from . import facebook, instagram, linkedin, reddit, threads, x
 from .http import FetchError
 
 DEFAULT_INSTALL_DIR = Path.home() / ".local" / "bin"
 
 _ROOT_HELP = """\
-Fetch public profile and post info from X, Instagram, Facebook, LinkedIn, and
-Reddit.
+Fetch public profile and post info from X, Instagram, Threads, Facebook,
+LinkedIn, and Reddit.
 
 Uses each platform's public, unauthenticated endpoints (X syndication,
-Instagram web_profile_info / OpenGraph, Facebook OpenGraph, LinkedIn logged-out
-pages / guest jobs, Reddit .json). No API keys required — but data is limited
+Instagram web_profile_info / OpenGraph, Threads web-rendered Relay /
+OpenGraph, Facebook OpenGraph, LinkedIn logged-out pages / guest jobs, Reddit
+.json). No API keys required — but data is limited
 to what those surfaces expose, and the platforms rate-limit aggressively.
 
 Examples:
@@ -45,6 +48,11 @@ Examples:
   social x tweet 20
   social instagram profile instagram
   social instagram post DYkrf_cS9-t
+  social threads profile zuck
+  social threads post https://www.threads.com/@threads/post/DCkkKl_OGb1
+  social threads posts threads --limit 12
+  social threads replies zuck
+  social threads search "meta ai" --limit 10
   social facebook profile zuck
   social facebook post https://www.facebook.com/zuck/posts/...
   social facebook photos facebook --all --limit 100   # needs \\[browser]
@@ -61,10 +69,12 @@ Examples:
 Global flags:
   -j / --json   Emit raw JSON instead of a rich table (works on any subcommand).
 
-Listing commands (fb photos / videos / posts) also accept:
-  -n / --limit N  Cap the number of items returned.
-  -a / --all      Drive headless Chromium (Playwright) to scroll for more
-                  than the server-rendered first batch. Requires the optional
+Listing commands:
+  -n / --limit N  Cap Threads posts/replies/media/reposts/search and Facebook
+                  photos/videos.
+  -a / --all      Facebook photos/videos only: drive headless Chromium
+                  (Playwright) to scroll for more than the server-rendered
+                  first batch. Requires the optional
                   \\[browser] extra:
                       pip install '.\\[browser]' && playwright install chromium
 
@@ -86,6 +96,18 @@ Instagram lookups via web_profile_info and post LD+JSON/OpenGraph.
   profile  — bio, counts, recent posts with display_url + video_url +
              carousel children + thumbnail variants
   post     — single post by shortcode or URL (image, video, carousel)
+"""
+
+_THREADS_HELP = """\
+Threads lookups via public web-rendered Relay payloads and OpenGraph fallback.
+
+  profile  — bio, follower count, profile image, recent threads
+  post     — single post by shortcode or URL, including media and counts
+  posts    — profile thread tab
+  replies  — profile replies tab
+  media    — profile media tab
+  reposts  — profile reposts tab
+  search   — public post search results
 """
 
 _FB_HELP = """\
@@ -148,11 +170,13 @@ app = typer.Typer(
 )
 x_app = typer.Typer(no_args_is_help=True, help=_X_HELP)
 ig_app = typer.Typer(no_args_is_help=True, help=_IG_HELP)
+threads_app = typer.Typer(no_args_is_help=True, help=_THREADS_HELP)
 fb_app = typer.Typer(no_args_is_help=True, help=_FB_HELP)
 li_app = typer.Typer(no_args_is_help=True, help=_LI_HELP)
 reddit_app = typer.Typer(no_args_is_help=True, help=_REDDIT_HELP)
 app.add_typer(x_app, name="x")
 app.add_typer(ig_app, name="instagram")
+app.add_typer(threads_app, name="threads")
 app.add_typer(fb_app, name="facebook")
 app.add_typer(li_app, name="linkedin")
 app.add_typer(reddit_app, name="reddit")
@@ -198,6 +222,7 @@ AllOpt = typer.Option(
 RedditLimitOpt = typer.Option(25, "--limit", "-n", help="Max Reddit items to return (1-100).")
 RedditSortOpt = typer.Option("hot", "--sort", "-s", help="Reddit listing sort.")
 RedditTimeOpt = typer.Option("week", "--time", "-t", help="Reddit time filter.")
+LimitOpt = typer.Option(24, "--limit", "-n", help="Max items to return.")
 
 
 @x_app.command("profile")
@@ -299,6 +324,156 @@ def ig_post(
       social instagram post https://www.instagram.com/p/DYkrf_cS9-t/
     """
     _run(instagram.post, shortcode, json=json, title=f"Instagram post {shortcode}")
+
+
+@threads_app.command("profile")
+def threads_profile(
+    username: str = typer.Argument(
+        ...,
+        help="Threads username, with or without leading '@' (e.g. 'zuck').",
+        metavar="USERNAME",
+    ),
+    json: bool = JsonOpt,
+) -> None:
+    """Fetch a Threads profile.
+
+    Returns profile bio, follower count, verification/private flags, profile
+    image variants, bio links, profile tags, and the first server-rendered
+    batch of recent threads with media, links, and engagement counts.
+
+    Example:
+
+      social threads profile zuck
+      social threads profile @threads --json
+    """
+    _run(threads.profile, username, json=json, title=f"Threads: @{username.lstrip('@')}")
+
+
+@threads_app.command("post")
+def threads_post(
+    value: str = typer.Argument(
+        ...,
+        help="Threads post URL or shortcode (e.g. 'DCkkKl_OGb1').",
+        metavar="URL_OR_CODE",
+    ),
+    json: bool = JsonOpt,
+) -> None:
+    """Fetch a Threads post by URL or shortcode.
+
+    Returns post text, author, engagement counts, image/video/carousel media,
+    link previews, reply metadata, and one-level quoted/reposted post details
+    when Threads renders them.
+
+    URLs and bare codes are accepted:
+
+      social threads post https://www.threads.com/@threads/post/DCkkKl_OGb1
+      social threads post DCkkKl_OGb1
+    """
+    _run(threads.post, value, json=json, title="Threads post")
+
+
+@threads_app.command("posts")
+def threads_posts(
+    username: str = typer.Argument(
+        ...,
+        help="Threads username, with or without leading '@'.",
+        metavar="USERNAME",
+    ),
+    limit: int = LimitOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """List public profile threads from /@user.
+
+    This uses the logged-out server-rendered first page. If Threads reports
+    `page_info.has_next_page`, more data exists upstream but is not available
+    through this unauthenticated HTTP path.
+    """
+    _run(
+        lambda u: threads.posts(u, limit=limit),
+        username,
+        json=json,
+        title=f"Threads posts: @{username.lstrip('@')}",
+    )
+
+
+@threads_app.command("replies")
+def threads_replies(
+    username: str = typer.Argument(
+        ...,
+        help="Threads username, with or without leading '@'.",
+        metavar="USERNAME",
+    ),
+    limit: int = LimitOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """List public replies from /@user/replies."""
+    _run(
+        lambda u: threads.replies(u, limit=limit),
+        username,
+        json=json,
+        title=f"Threads replies: @{username.lstrip('@')}",
+    )
+
+
+@threads_app.command("media")
+def threads_media(
+    username: str = typer.Argument(
+        ...,
+        help="Threads username, with or without leading '@'.",
+        metavar="USERNAME",
+    ),
+    limit: int = LimitOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """List public media threads from /@user/media."""
+    _run(
+        lambda u: threads.media(u, limit=limit),
+        username,
+        json=json,
+        title=f"Threads media: @{username.lstrip('@')}",
+    )
+
+
+@threads_app.command("reposts")
+def threads_reposts(
+    username: str = typer.Argument(
+        ...,
+        help="Threads username, with or without leading '@'.",
+        metavar="USERNAME",
+    ),
+    limit: int = LimitOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """List public reposts from /@user/reposts."""
+    _run(
+        lambda u: threads.reposts(u, limit=limit),
+        username,
+        json=json,
+        title=f"Threads reposts: @{username.lstrip('@')}",
+    )
+
+
+@threads_app.command("search")
+def threads_search(
+    query: str = typer.Argument(
+        ...,
+        help="Search query text.",
+        metavar="QUERY",
+    ),
+    limit: int = LimitOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """Search public Threads posts.
+
+    Results are the first server-rendered logged-out search batch, normalized
+    into the same thread/post shape as profile tab results.
+    """
+    _run(
+        lambda q: threads.search(q, limit=limit),
+        query,
+        json=json,
+        title=f"Threads search: {query}",
+    )
 
 
 @fb_app.command("profile")
