@@ -1,4 +1,4 @@
-"""Real-network smoke tests against live X, Instagram, Facebook, and LinkedIn endpoints.
+"""Real-network smoke tests against live X, Instagram, Facebook, LinkedIn, and Reddit endpoints.
 
 Opt-in only. Run with:
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from social_cli import facebook, instagram, linkedin, x
+from social_cli import facebook, instagram, linkedin, reddit, x
 from social_cli.http import FetchError
 
 pytestmark = pytest.mark.network
@@ -199,3 +199,53 @@ def test_linkedin_company_jobs_live():
     assert first["id"]
     assert first["url"].startswith("https://www.linkedin.com/jobs/view/")
     assert first["company"] or first["title"]
+
+
+# ---------------------------------------------------------------- Reddit
+
+
+@pytest.fixture(scope="module")
+def reddit_posts_data():
+    try:
+        return reddit.posts("python", sort="hot", limit=5)
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+
+
+def test_reddit_subreddit_live():
+    try:
+        data = reddit.subreddit("python")
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["display_name"].lower() == "python"
+    assert data["subscribers"] > 100_000
+    assert data["url"] == "https://www.reddit.com/r/Python/" or data["url"].lower().endswith("/r/python/")
+
+
+def test_reddit_posts_live(reddit_posts_data):
+    assert reddit_posts_data["subreddit"] == "python"
+    assert reddit_posts_data["count"] > 0
+    first = reddit_posts_data["posts"][0]
+    assert first["id"]
+    assert first["title"]
+    assert first["permalink"].startswith("https://www.reddit.com/r/")
+    assert "media" in first
+
+
+def test_reddit_post_live(reddit_posts_data):
+    post_id = reddit_posts_data["posts"][0]["id"]
+    try:
+        data = reddit.post(post_id, limit=5)
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["post"]["id"] == post_id
+    assert isinstance(data["comments"], list)
+
+
+def test_reddit_search_live():
+    try:
+        data = reddit.search("python packaging", subreddit="python", limit=5)
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["subreddit"] == "python"
+    assert isinstance(data["posts"], list)

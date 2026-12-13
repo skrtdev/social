@@ -1,14 +1,15 @@
 # social
 
 A small Python CLI to fetch public profile, post, business, search, and job
-info from **X / Twitter**, **Instagram**, **Facebook**, and **LinkedIn**. Built
-with [typer](https://typer.tiangolo.com/) and
+info from **X / Twitter**, **Instagram**, **Facebook**, **LinkedIn**, and
+**Reddit**. Built with [typer](https://typer.tiangolo.com/) and
 [curl_cffi](https://github.com/yifeikong/curl_cffi) (impersonates a real Chrome
 to slip past basic anti-bot filters).
 
 No API keys required — everything goes through the platforms' public
-embed / OpenGraph surfaces. That means the data is shallower than what the
-official Graph / X APIs return, but you can run it with zero setup.
+embed / OpenGraph / `.json` surfaces. That means the data is shallower than
+what the official Graph / X / Reddit APIs return, but you can run it with zero
+setup.
 
 ## Install
 
@@ -73,6 +74,16 @@ social linkedin post urn:li:activity:123456789
 social linkedin job 1234567890
 social linkedin jobs "founding engineer" --location "San Francisco" -n 25
 social linkedin search "openai" --type companies
+
+# Reddit
+social reddit subreddit python
+social reddit rules python
+social reddit posts python --sort top --time week --limit 25
+social reddit user spez
+social reddit user-posts spez --limit 20
+social reddit user-comments spez --sort top --time year
+social reddit post https://www.reddit.com/r/python/comments/...
+social reddit search "python packaging" --subreddit python --sort new
 ```
 
 Add `--json` / `-j` to any command for raw JSON instead of the rich table.
@@ -121,6 +132,12 @@ search pages for people, companies/businesses, schools, posts, and jobs.
 page, and `company-posts` extracts public company activity links when LinkedIn
 does not redirect that page to sign-in.
 
+**Reddit** — public `.json` endpoints for subreddit metadata, rules, subreddit
+listings, user profiles, user submissions/comments, post detail pages with
+nested comments, and global or subreddit-scoped search. Posts include rich media
+normalization for preview images, galleries, Reddit-hosted video, embeds,
+crossposts, flair, score/comment counts, and safety flags.
+
 ## Caveats
 
 These are all unauthenticated, public-only paths:
@@ -132,15 +149,19 @@ These are all unauthenticated, public-only paths:
 - **LinkedIn** gates most non-job data behind sign-in. Jobs are the richest
   logged-out surface; profiles, businesses, posts, and search return whatever
   public metadata LinkedIn renders.
+- **Reddit** serves public logged-out `.json`, but refuses it (HTTP 403) from
+  some networks/IPs and under volume; private, quarantined, or gated
+  communities can also fail or return thinner payloads.
 
 For real volume or richer fields (private accounts, full timelines, native
-MP4 URLs on FB videos), use the official APIs with a token.
+MP4 URLs on FB videos, authenticated Reddit actions), use the official APIs
+with a token.
 
 ## Development
 
 ```bash
 .venv/bin/pytest                 # unit tests, fully mocked (no network)
-.venv/bin/pytest -m network      # live smoke tests against all four platforms
+.venv/bin/pytest -m network      # live smoke tests against all platforms
 ```
 
 Live tests gracefully `skip` on 429s / rate-limits so they don't false-fail.

@@ -6,7 +6,7 @@ import json as jsonlib
 
 from typer.testing import CliRunner
 
-from social_cli import facebook, instagram, linkedin, main, x
+from social_cli import facebook, instagram, linkedin, main, reddit, x
 from tests.conftest import FakeResponse
 
 runner = CliRunner()
@@ -19,6 +19,7 @@ def test_root_shows_subcommands():
     assert "instagram" in result.stdout
     assert "facebook" in result.stdout
     assert "linkedin" in result.stdout
+    assert "reddit" in result.stdout
 
 
 def test_x_profile_json(monkeypatch):
@@ -181,6 +182,30 @@ def test_linkedin_company_posts_json_passes_limit(monkeypatch):
     data = jsonlib.loads(result.stdout)
     assert data["type"] == "company_posts"
     assert seen == {"company_name": "openai", "limit": 4}
+
+
+def test_reddit_subreddit_json(monkeypatch):
+    monkeypatch.setattr(
+        reddit,
+        "get",
+        lambda url, **kw: FakeResponse(
+            _json={
+                "kind": "t5",
+                "data": {
+                    "display_name": "python",
+                    "display_name_prefixed": "r/python",
+                    "title": "Python",
+                    "subscribers": 1_000_000,
+                    "url": "/r/python/",
+                },
+            }
+        ),
+    )
+    result = runner.invoke(main.app, ["reddit", "subreddit", "python", "--json"])
+    assert result.exit_code == 0, result.stdout
+    data = jsonlib.loads(result.stdout)
+    assert data["display_name_prefixed"] == "r/python"
+    assert data["subscribers"] == 1_000_000
 
 
 def test_x_profile_runtime_error_exits_1(monkeypatch):
