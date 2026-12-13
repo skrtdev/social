@@ -221,26 +221,11 @@ def test_linkedin_company_posts_json_passes_limit(monkeypatch):
 
 def test_reddit_subreddit_json(monkeypatch):
     monkeypatch.setattr(
-        reddit,
-        "get",
-        lambda url, **kw: FakeResponse(
-            _json={
-                "kind": "t5",
-                "data": {
-                    "display_name": "python",
-                    "display_name_prefixed": "r/python",
-                    "title": "Python",
-                    "subscribers": 1_000_000,
-                    "url": "/r/python/",
-                },
-            }
-        ),
+        reddit, "subreddit", lambda name: {"display_name_prefixed": f"r/{name}"}
     )
     result = runner.invoke(main.app, ["reddit", "subreddit", "python", "--json"])
     assert result.exit_code == 0, result.stdout
-    data = jsonlib.loads(result.stdout)
-    assert data["display_name_prefixed"] == "r/python"
-    assert data["subscribers"] == 1_000_000
+    assert jsonlib.loads(result.stdout)["display_name_prefixed"] == "r/python"
 
 
 def test_x_profile_runtime_error_exits_1(monkeypatch):

@@ -5,7 +5,7 @@ description = "CLI to fetch public social profile, post, business, search, and j
 requires-python = ">=3.10"
 dependencies = [
     "typer>=0.12",
-    "curl_cffi>=0.7",
+    "curl_cffi>=0.17.1",
     "rich>=13.7",
 ]
 

@@ -8,7 +8,7 @@ info from **X / Twitter**, **Instagram**, **Threads**, **Facebook**,
 to slip past basic anti-bot filters).
 
 No API keys required — everything goes through the platforms' public
-embed / OpenGraph / `.json` surfaces. That means the data is shallower than
+embed / OpenGraph surfaces. That means the data is shallower than
 what the official Graph / X / Reddit APIs return, but you can run it with zero
 setup.
 
@@ -88,13 +88,9 @@ social linkedin search "openai" --type companies
 
 # Reddit
 social reddit subreddit python
-social reddit rules python
-social reddit posts python --sort top --time week --limit 25
-social reddit user spez
-social reddit user-posts spez --limit 20
-social reddit user-comments spez --sort top --time year
+social reddit posts python --limit 10
+social reddit post z1c9z
 social reddit post https://www.reddit.com/r/python/comments/...
-social reddit search "python packaging" --subreddit python --sort new
 
 # TikTok
 social tiktok profile scout2015
@@ -156,11 +152,9 @@ search pages for people, companies/businesses, schools, posts, and jobs.
 page, and `company-posts` extracts public company activity links when LinkedIn
 does not redirect that page to sign-in.
 
-**Reddit** — public `.json` endpoints for subreddit metadata, rules, subreddit
-listings, user profiles, user submissions/comments, post detail pages with
-nested comments, and global or subreddit-scoped search. Posts include rich media
-normalization for preview images, galleries, Reddit-hosted video, embeds,
-crossposts, flair, score/comment counts, and safety flags.
+**Reddit** — read from the public embed pages: a subreddit's name, icon and
+weekly activity; the posts in its default feed; and single posts with text,
+score, comment count, images and video (MP4 / HLS).
 
 **TikTok** — creator profiles through public embed pages: handle, nickname,
 bio/signature, verification state, follower/following/like/video counts, avatar
@@ -186,16 +180,16 @@ These are all unauthenticated, public-only paths:
 - **LinkedIn** gates most non-job data behind sign-in. Jobs are the richest
   logged-out surface; profiles, businesses, posts, and search return whatever
   public metadata LinkedIn renders.
-- **Reddit** serves public logged-out `.json`, but refuses it (HTTP 403) from
-  some networks/IPs and under volume; private, quarantined, or gated
-  communities can also fail or return thinner payloads.
+- **Reddit** blocks its normal pages and `.json` for logged-out clients, so only
+  what embeds show is available: no users, search, rules or comment threads, and
+  the feed cannot be sorted or paged.
 - **TikTok** login-gates normal profile/video pages and client-renders video
   embeds; this CLI uses the public creator embed plus official oEmbed, so
   single-video data is thin and direct media URLs are signed and expire.
 
 For real volume or richer fields (private accounts, full timelines, official
-Threads account data, native MP4 URLs on FB videos, authenticated Reddit
-actions, non-expiring TikTok media URLs), use the official APIs with a token.
+Threads account data, native MP4 URLs on FB videos, Reddit comments
+and search, non-expiring TikTok media URLs), use the official APIs with a token.
 
 ## Development
 

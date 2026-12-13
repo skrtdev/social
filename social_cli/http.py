@@ -6,7 +6,7 @@ from typing import Any
 
 from curl_cffi import requests
 
-DEFAULT_IMPERSONATE = "chrome124"
+DEFAULT_IMPERSONATE = "chrome154"
 DEFAULT_TIMEOUT = 20
 
 

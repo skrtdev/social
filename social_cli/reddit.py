@@ -1,59 +1,107 @@
-"""Reddit lookups via public JSON endpoints.
+"""Reddit lookups via public embed pages.
 
-Reddit exposes most logged-out surfaces as ``.json`` documents. These are not
-the official OAuth API and can still rate-limit, but they are reliable enough
-for public subreddit, user, listing, search, and comment lookups without an
-API key.
+Reddit no longer serves its normal pages to logged-out clients, but the embed
+pages it offers to third-party sites (``embed.reddit.com``) are still
+server-rendered HTML. They cover single posts and a subreddit's default feed.
+There is no embed for users, search, rules or comment threads.
 """
 
 from __future__ import annotations
 
-import html
+import json
 import re
-from typing import Any
-from urllib.parse import quote, urlparse
+from html.parser import HTMLParser
+from typing import Any, Iterator
+from urllib.parse import urlparse
 
 from .http import FetchError, get
 
 BASE_URL = "https://www.reddit.com"
+EMBED_URL = "https://embed.reddit.com"
 
-SUBREDDIT_SORTS = {"hot", "new", "top", "rising", "controversial"}
-USER_SORTS = {"new", "hot", "top", "controversial"}
-COMMENT_SORTS = {"confidence", "top", "new", "controversial", "old", "qa", "live"}
-SEARCH_SORTS = {"relevance", "hot", "top", "new", "comments"}
-TIME_FILTERS = {"hour", "day", "week", "month", "year", "all"}
+_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+_VOID_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+    "source", "track", "wbr",
+}
+_BLOCK_TAGS = {
+    "p", "div", "ul", "ol", "pre", "blockquote", "table", "tr",
+    "h1", "h2", "h3", "h4", "h5", "h6",
+}
 
-_POST_ID_RE = re.compile(r"^[A-Za-z0-9]+$")
+
+class _Node:
+    def __init__(self, tag: str, attrs: dict[str, str]) -> None:
+        self.tag = tag
+        self.attrs = attrs
+        self.children: list[_Node | str] = []
+
+    def walk(self) -> Iterator[_Node]:
+        yield self
+        for child in self.children:
+            if isinstance(child, _Node):
+                yield from child.walk()
+
+    def find(self, tag: str | None = None, **attrs: str) -> _Node | None:
+        return next(self.find_all(tag, **attrs), None)
+
+    def find_all(self, tag: str | None = None, **attrs: str) -> Iterator[_Node]:
+        """Match by tag and attributes. ``data_testid`` means ``data-testid``."""
+        for node in self.walk():
+            if tag and node.tag != tag:
+                continue
+            if all(node.attrs.get(k.replace("_", "-")) == v for k, v in attrs.items()):
+                yield node
+
+    def text(self) -> str:
+        parts = [c if isinstance(c, str) else c.text() for c in self.children]
+        return " ".join("".join(parts).split())
 
 
-def _reddit_headers() -> dict[str, str]:
+class _TreeBuilder(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.root = _Node("", {})
+        self._stack = [self.root]
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        node = _Node(tag, {k: v or "" for k, v in attrs})
+        self._stack[-1].children.append(node)
+        if tag not in _VOID_TAGS:
+            self._stack.append(node)
+
+    def handle_endtag(self, tag: str) -> None:
+        for i in range(len(self._stack) - 1, 0, -1):
+            if self._stack[i].tag == tag:
+                del self._stack[i:]
+                return
+
+    def handle_data(self, data: str) -> None:
+        self._stack[-1].children.append(data)
+
+
+def _parse(html_text: str) -> _Node:
+    builder = _TreeBuilder()
+    builder.feed(html_text)
+    builder.close()
+    return builder.root
+
+
+def _headers() -> dict[str, str]:
     return {
-        "Accept": "application/json,text/javascript,*/*;q=0.1",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
-        "User-Agent": "social-cli/0.1 (public reddit json fetcher)",
     }
 
 
-def _json_get(path: str, params: dict[str, Any] | None = None) -> Any:
-    url = path if path.startswith("http") else f"{BASE_URL}{path}"
-    merged_params = {"raw_json": 1}
-    if params:
-        merged_params.update({k: v for k, v in params.items() if v is not None})
+def _fetch(path: str) -> _Node:
     try:
-        resp = get(url, params=merged_params, headers=_reddit_headers())
+        resp = get(f"{EMBED_URL}{path}", headers=_headers())
     except FetchError as e:
         if e.status in {403, 429}:
-            e.hint = (
-                "Reddit refuses some logged-out .json traffic depending on network/IP "
-                "and request volume. Try again later or from another network, or use "
-                "Reddit's official OAuth API for reliable access."
-            )
+            e.hint = "Reddit blocked or rate-limited this request. Wait a minute and try again."
         raise
-    data = resp.json()
-    if isinstance(data, dict) and data.get("error"):
-        message = data.get("message") or data.get("reason") or "Reddit returned an error"
-        raise RuntimeError(f"Reddit error {data.get('error')}: {message}")
-    return data
+    return _parse(resp.text)
 
 
 def _parts(value: str) -> list[str]:
@@ -66,628 +114,222 @@ def _parts(value: str) -> list[str]:
 def _subreddit_name(value: str) -> str:
     parts = _parts(value)
     lower = [p.lower() for p in parts]
-    if "r" in lower:
-        idx = lower.index("r")
-        if idx + 1 < len(parts):
-            return parts[idx + 1]
-    if len(parts) == 1:
-        value = parts[0]
-    else:
-        value = value.strip().strip("/")
-    value = value.removeprefix("r/").removeprefix("/r/")
-    if not value or "/" in value:
+    name = ""
+    if "r" in lower and lower.index("r") + 1 < len(parts):
+        name = parts[lower.index("r") + 1]
+    elif len(parts) == 1:
+        name = parts[0]
+    if not _NAME_RE.fullmatch(name):
         raise ValueError(f"Could not parse subreddit from {value!r}.")
-    return value
+    return name
 
 
-def _username(value: str) -> str:
+def _post_ref(value: str) -> tuple[str, str]:
+    """Return ``(subreddit, post_id)``.
+
+    The embed resolves a post by ID whatever subreddit is in the path, so a
+    bare ID uses a placeholder.
+    """
     parts = _parts(value)
     lower = [p.lower() for p in parts]
-    for marker in ("user", "u"):
-        if marker in lower:
-            idx = lower.index(marker)
-            if idx + 1 < len(parts):
-                return parts[idx + 1]
-    if len(parts) == 1:
-        value = parts[0]
-    else:
-        value = value.strip().strip("/")
-    value = value.removeprefix("u/").removeprefix("/u/")
-    value = value.removeprefix("user/").removeprefix("/user/")
-    if not value or "/" in value:
-        raise ValueError(f"Could not parse Reddit username from {value!r}.")
-    return value.lstrip("@")
-
-
-def _post_id(value: str) -> str:
-    parts = _parts(value)
-    lower = [p.lower() for p in parts]
-    if "comments" in lower:
+    subreddit, post_id = "reddit", ""
+    if "comments" in lower and lower.index("comments") + 1 < len(parts):
         idx = lower.index("comments")
-        if idx + 1 < len(parts):
-            return parts[idx + 1].removeprefix("t3_")
-    if len(parts) == 1:
-        candidate = parts[0]
-    else:
-        candidate = value.strip().strip("/")
-    candidate = candidate.removeprefix("t3_")
-    if not _POST_ID_RE.fullmatch(candidate):
-        raise ValueError(
-            "Post must be a Reddit post ID, t3_ fullname, or comments URL."
-        )
-    return candidate
+        post_id = parts[idx + 1]
+        if idx >= 2 and lower[idx - 2] == "r":
+            subreddit = parts[idx - 1]
+    elif len(parts) == 1:
+        post_id = parts[0]
+    post_id = post_id.removeprefix("t3_")
+    if not (post_id.isalnum() and _NAME_RE.fullmatch(subreddit)):
+        raise ValueError("Post must be a Reddit post ID, t3_ fullname, or comments URL.")
+    return subreddit, post_id
 
 
-def _clean_url(value: Any) -> str | None:
-    if not isinstance(value, str) or not value:
+def _json_attr(node: _Node | None, name: str) -> dict[str, Any]:
+    if node is None:
+        return {}
+    try:
+        data = json.loads(node.attrs.get(name) or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _count(node: _Node | None) -> int | None:
+    number = node.find("faceplate-number") if node else None
+    value = number.attrs.get("number", "") if number else ""
+    return int(value) if value.lstrip("-").isdigit() else None
+
+
+def _body_text(node: _Node) -> str:
+    def render(n: _Node, pre: bool) -> str:
+        pre = pre or n.tag == "pre"
+        out = []
+        for child in n.children:
+            if isinstance(child, str):
+                out.append(child if pre else re.sub(r"\s+", " ", child))
+            else:
+                out.append(render(child, pre))
+        text = "".join(out)
+        if n.tag == "br":
+            return "\n"
+        if n.tag == "li":
+            return f"\n- {text.strip()}"
+        if n.tag in _BLOCK_TAGS:
+            return f"\n\n{text if pre else text.strip()}\n\n"
+        return text
+
+    text = render(node, False)
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]+\n", "\n", text)).strip()
+
+
+def _largest_src(img: _Node) -> str:
+    best_url, best_width = img.attrs.get("src", ""), 0
+    for entry in img.attrs.get("srcset", "").split(","):
+        url, _, width = entry.strip().partition(" ")
+        if width.endswith("w") and width[:-1].isdigit() and int(width[:-1]) > best_width:
+            best_url, best_width = url, int(width[:-1])
+    return best_url
+
+
+def _images(node: _Node) -> list[str]:
+    images: dict[str, str] = {}  # keyed by path so size variants collapse
+    for img in node.find_all("img"):
+        url = _largest_src(img)
+        parsed = urlparse(url)
+        if parsed.netloc in {"preview.redd.it", "external-preview.redd.it", "i.redd.it"}:
+            images.setdefault(parsed.path, url)
+    return list(images.values())
+
+
+def _video(node: _Node) -> dict[str, Any] | None:
+    player = node.find("shreddit-player")
+    if player is None:
         return None
-    value = html.unescape(value)
-    if value.startswith("//"):
-        return f"https:{value}"
-    if value.startswith("/"):
-        return f"{BASE_URL}{value}"
-    return value
-
-
-def _image_variant(node: dict[str, Any] | None) -> dict[str, Any] | None:
-    if not node:
-        return None
-    url = _clean_url(node.get("url") or node.get("u"))
-    if not url:
-        return None
+    media = _json_attr(player, "packaged-media-json").get("playbackMp4s") or {}
+    variants = []
+    for item in media.get("permutations") or []:
+        source = item.get("source") or {}
+        if source.get("url"):
+            dims = source.get("dimensions") or {}
+            variants.append(
+                {
+                    "url": source["url"],
+                    "width": dims.get("width"),
+                    "height": dims.get("height"),
+                    "bitrate_bps": source.get("bitrateBps"),
+                }
+            )
+    best = max(variants, key=lambda v: v["bitrate_bps"] or 0, default=None)
     return {
-        "url": url,
-        "width": node.get("width") or node.get("x"),
-        "height": node.get("height") or node.get("y"),
+        "mp4_url": best["url"] if best else player.attrs.get("preview") or None,
+        "hls_url": player.attrs.get("src") or None,
+        "poster": player.attrs.get("poster") or None,
+        "captions_url": player.attrs.get("caption-url") or None,
+        "duration": media.get("duration"),
+        "variants": variants,
     }
 
 
-def _preview_images(data: dict[str, Any]) -> list[dict[str, Any]]:
-    images: list[dict[str, Any]] = []
-    for image in ((data.get("preview") or {}).get("images") or []):
-        source = _image_variant(image.get("source"))
-        if not source:
-            continue
-        images.append(
-            {
-                "id": image.get("id"),
-                "source": source,
-                "resolutions": [
-                    v for v in (_image_variant(r) for r in image.get("resolutions") or []) if v
-                ],
-                "variants": {
-                    k: {
-                        "source": _image_variant((variant or {}).get("source")),
-                        "resolutions": [
-                            v
-                            for v in (
-                                _image_variant(r)
-                                for r in ((variant or {}).get("resolutions") or [])
-                            )
-                            if v
-                        ],
-                    }
-                    for k, variant in (image.get("variants") or {}).items()
-                },
-            }
-        )
-    return images
+def _post_from(node: _Node, meta: dict[str, Any]) -> dict[str, Any]:
+    """Build a post from a feed entry or a single-post embed.
 
-
-def _gallery_items(data: dict[str, Any]) -> list[dict[str, Any]]:
-    gallery = data.get("gallery_data") or {}
-    metadata = data.get("media_metadata") or {}
-    out: list[dict[str, Any]] = []
-    for item in gallery.get("items") or []:
-        media_id = item.get("media_id")
-        meta = metadata.get(media_id) or {}
-        source = _image_variant(meta.get("s"))
-        out.append(
-            {
-                "id": media_id,
-                "caption": item.get("caption"),
-                "outbound_url": item.get("outbound_url"),
-                "type": meta.get("e"),
-                "status": meta.get("status"),
-                "source": source,
-                "resolutions": [
-                    v for v in (_image_variant(r) for r in meta.get("p") or []) if v
-                ],
-            }
-        )
-    return out
-
-
-def _reddit_video(data: dict[str, Any]) -> dict[str, Any] | None:
-    for container in (
-        data.get("secure_media") or {},
-        data.get("media") or {},
-        data.get("preview") or {},
-    ):
-        video = container.get("reddit_video") or container.get("reddit_video_preview")
-        if video:
-            return {
-                "fallback_url": _clean_url(video.get("fallback_url")),
-                "hls_url": _clean_url(video.get("hls_url")),
-                "dash_url": _clean_url(video.get("dash_url")),
-                "scrubber_media_url": _clean_url(video.get("scrubber_media_url")),
-                "duration": video.get("duration"),
-                "width": video.get("width"),
-                "height": video.get("height"),
-                "bitrate_kbps": video.get("bitrate_kbps"),
-                "is_gif": video.get("is_gif"),
-                "has_audio": video.get("has_audio"),
-                "transcoding_status": video.get("transcoding_status"),
-            }
-    return None
-
-
-def _oembed(data: dict[str, Any]) -> dict[str, Any] | None:
-    raw = ((data.get("secure_media") or {}).get("oembed")) or (
-        (data.get("media") or {}).get("oembed")
+    ``meta`` is the post's own JSON attribute (id, url, type, nsfw).
+    """
+    title = node.find("a", data_testid="post-title") or node.find("a", id="embed-title")
+    author = next(
+        (a.text() for a in node.find_all("a") if "/user/" in a.attrs.get("href", "") and a.text()),
+        None,
     )
-    if not raw:
-        return None
-    return {
-        "provider_name": raw.get("provider_name"),
-        "provider_url": raw.get("provider_url"),
-        "title": raw.get("title"),
-        "author_name": raw.get("author_name"),
-        "author_url": raw.get("author_url"),
-        "html": raw.get("html"),
-        "thumbnail_url": _clean_url(raw.get("thumbnail_url")),
-        "thumbnail_width": raw.get("thumbnail_width"),
-        "thumbnail_height": raw.get("thumbnail_height"),
-        "width": raw.get("width"),
-        "height": raw.get("height"),
-    }
-
-
-def _media(data: dict[str, Any]) -> dict[str, Any]:
-    preview_images = _preview_images(data)
-    gallery = _gallery_items(data)
-    video = _reddit_video(data)
-    oembed = _oembed(data)
-    image_urls = [
-        img["source"]["url"] for img in preview_images if (img.get("source") or {}).get("url")
-    ]
-    image_urls.extend(
-        item["source"]["url"] for item in gallery if (item.get("source") or {}).get("url")
+    post_id = str(meta.get("id") or "").removeprefix("t3_")
+    # The title always links to the comments page; meta["url"] is the outbound
+    # link for link posts in the single-post embed.
+    href = title.attrs.get("href", "") if title else ""
+    permalink = href.split("?")[0] or meta.get("url")
+    path = _parts(permalink or "")
+    time = node.find("faceplate-timeago")
+    body = node.find("div", id=f"t3_{post_id}-post-rtjson-content")
+    links = (
+        [a.attrs["href"] for a in body.find_all("a") if a.attrs.get("href")] if body else []
     )
-
-    if gallery:
-        media_type = "gallery"
-    elif video:
-        media_type = "reddit_video"
-    elif preview_images:
-        media_type = "image"
-    elif oembed:
-        media_type = "embed"
-    elif data.get("is_self"):
-        media_type = "self"
-    else:
-        media_type = "link"
-
     return {
-        "type": media_type,
-        "post_hint": data.get("post_hint"),
-        "thumbnail": _clean_url(data.get("thumbnail")) or data.get("thumbnail"),
-        "url": _clean_url(data.get("url_overridden_by_dest") or data.get("url")),
-        "images": image_urls,
-        "preview_images": preview_images,
-        "video": video,
-        "gallery": gallery,
-        "oembed": oembed,
+        "id": post_id,
+        "title": title.text() if title else None,
+        "subreddit": path[1] if len(path) > 1 and path[0] == "r" else None,
+        "author": author,
+        "created_at": time.attrs.get("ts") if time else None,
+        "permalink": permalink,
+        "url": meta.get("url") or permalink,
+        "type": meta.get("type"),
+        "nsfw": meta.get("nsfw"),
+        "score": _count(node.find("a", data_testid="upvote")),
+        "body": _body_text(body) if body else None,
+        "links": links,
+        "images": _images(node),
+        "video": _video(node),
     }
 
 
-def _normalize_post(data: dict[str, Any]) -> dict[str, Any]:
-    crossposts = [
-        {
-            "id": p.get("id"),
-            "title": p.get("title"),
-            "subreddit": p.get("subreddit"),
-            "author": p.get("author"),
-            "permalink": _clean_url(p.get("permalink")),
-            "url": _clean_url(p.get("url")),
-        }
-        for p in data.get("crosspost_parent_list") or []
-    ]
-    edited = data.get("edited")
-    return {
-        "id": data.get("id"),
-        "fullname": data.get("name"),
-        "title": data.get("title"),
-        "subreddit": data.get("subreddit"),
-        "subreddit_prefixed": data.get("subreddit_name_prefixed"),
-        "author": data.get("author"),
-        "author_fullname": data.get("author_fullname"),
-        "created_utc": data.get("created_utc"),
-        "permalink": _clean_url(data.get("permalink")),
-        "url": _clean_url(data.get("url")),
-        "domain": data.get("domain"),
-        "is_self": data.get("is_self"),
-        "selftext": data.get("selftext"),
-        "selftext_html": html.unescape(data.get("selftext_html") or "")
-        if data.get("selftext_html")
-        else None,
-        "score": data.get("score"),
-        "ups": data.get("ups"),
-        "downs": data.get("downs"),
-        "upvote_ratio": data.get("upvote_ratio"),
-        "num_comments": data.get("num_comments"),
-        "over_18": data.get("over_18"),
-        "spoiler": data.get("spoiler"),
-        "locked": data.get("locked"),
-        "stickied": data.get("stickied"),
-        "distinguished": data.get("distinguished"),
-        "edited": edited if edited is not False else None,
-        "link_flair_text": data.get("link_flair_text"),
-        "author_flair_text": data.get("author_flair_text"),
-        "is_original_content": data.get("is_original_content"),
-        "is_video": data.get("is_video"),
-        "media": _media(data),
-        "crossposts": crossposts,
-    }
+def _screenview(page: _Node) -> dict[str, Any]:
+    return _json_attr(page.find("shreddit-screenview-data"), "data")
 
 
-def _listing_data(payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(payload, dict) or payload.get("kind") != "Listing":
-        raise RuntimeError("Expected a Reddit Listing payload.")
-    data = payload.get("data") or {}
-    if not isinstance(data, dict):
-        raise RuntimeError("Expected Reddit Listing data.")
-    return data
-
-
-def _normalize_post_listing(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    data = _listing_data(payload)
-    posts = [
-        _normalize_post(child.get("data") or {})
-        for child in data.get("children") or []
-        if child.get("kind") == "t3"
-    ]
-    return posts, {
-        "after": data.get("after"),
-        "before": data.get("before"),
-        "dist": data.get("dist"),
-    }
-
-
-def _normalize_comment(child: dict[str, Any]) -> dict[str, Any]:
-    kind = child.get("kind")
-    data = child.get("data") or {}
-    if kind == "more":
-        return {
-            "kind": "more",
-            "id": data.get("id"),
-            "name": data.get("name"),
-            "parent_id": data.get("parent_id"),
-            "count": data.get("count"),
-            "children": data.get("children") or [],
-        }
-
-    replies_raw = data.get("replies")
-    replies: list[dict[str, Any]] = []
-    if isinstance(replies_raw, dict):
-        replies = _normalize_comment_listing(replies_raw)
-
-    edited = data.get("edited")
-    return {
-        "kind": "comment",
-        "id": data.get("id"),
-        "fullname": data.get("name"),
-        "parent_id": data.get("parent_id"),
-        "link_id": data.get("link_id"),
-        "author": data.get("author"),
-        "author_fullname": data.get("author_fullname"),
-        "subreddit": data.get("subreddit"),
-        "body": data.get("body"),
-        "body_html": html.unescape(data.get("body_html") or "")
-        if data.get("body_html")
-        else None,
-        "created_utc": data.get("created_utc"),
-        "score": data.get("score"),
-        "ups": data.get("ups"),
-        "controversiality": data.get("controversiality"),
-        "depth": data.get("depth"),
-        "permalink": _clean_url(data.get("permalink")),
-        "distinguished": data.get("distinguished"),
-        "stickied": data.get("stickied"),
-        "edited": edited if edited is not False else None,
-        "is_submitter": data.get("is_submitter"),
-        "link_title": data.get("link_title"),
-        "link_permalink": _clean_url(data.get("link_permalink")),
-        "replies": replies,
-        "reply_count": len(replies),
-    }
-
-
-def _normalize_comment_listing(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    data = _listing_data(payload)
-    return [_normalize_comment(child) for child in data.get("children") or []]
-
-
-def _limit(value: int) -> int:
-    return max(1, min(int(value), 100))
-
-
-def _ensure_choice(value: str, choices: set[str], label: str) -> str:
-    normalized = value.lower()
-    if normalized not in choices:
-        joined = ", ".join(sorted(choices))
-        raise ValueError(f"Unsupported {label} {value!r}. Expected one of: {joined}.")
-    return normalized
+def _subreddit_page(name: str) -> tuple[str, _Node]:
+    sr = _subreddit_name(name)
+    page = _fetch(f"/r/{sr}/")
+    if not _screenview(page).get("subreddit"):
+        raise RuntimeError(f"r/{sr} was not found or cannot be embedded.")
+    return sr, page
 
 
 def subreddit(name: str) -> dict[str, Any]:
-    """Fetch public metadata for a subreddit."""
-    sr = _subreddit_name(name)
-    payload = _json_get(f"/r/{quote(sr)}/about.json")
-    data = payload.get("data") or {}
-    if not data:
-        raise RuntimeError(f"No subreddit data returned for {sr!r}.")
+    """Fetch the metadata shown in a subreddit's embed header."""
+    sr, page = _subreddit_page(name)
+    data = _screenview(page)["subreddit"]
+    header_name = page.find("a", data_testid="subreddit-name")
+    icon = page.find("a", data_testid="subreddit-icon")
+    icon_img = icon.find("img") if icon else None
+    display = header_name.text() if header_name else sr
     return {
-        "display_name": data.get("display_name"),
-        "display_name_prefixed": data.get("display_name_prefixed"),
-        "title": data.get("title"),
-        "url": _clean_url(data.get("url")),
-        "public_description": data.get("public_description"),
-        "description": data.get("description"),
-        "subscribers": data.get("subscribers"),
-        "active_user_count": data.get("active_user_count") or data.get("accounts_active"),
-        "created_utc": data.get("created_utc"),
-        "over_18": data.get("over18"),
-        "quarantine": data.get("quarantine"),
-        "subreddit_type": data.get("subreddit_type"),
-        "submission_type": data.get("submission_type"),
-        "lang": data.get("lang"),
-        "icon_img": _clean_url(data.get("icon_img")),
-        "community_icon": _clean_url(data.get("community_icon")),
-        "banner_img": _clean_url(data.get("banner_img")),
-        "banner_background_image": _clean_url(data.get("banner_background_image")),
-        "header_img": _clean_url(data.get("header_img")),
-        "key_color": data.get("key_color"),
-        "allow_images": data.get("allow_images"),
-        "allow_videos": data.get("allow_videos"),
-        "allow_videogifs": data.get("allow_videogifs"),
-        "wiki_enabled": data.get("wiki_enabled"),
-        "spoilers_enabled": data.get("spoilers_enabled"),
-        "original_content_tag_enabled": data.get("original_content_tag_enabled"),
-        "link_flair_enabled": data.get("link_flair_enabled"),
-    }
-
-
-def rules(name: str) -> dict[str, Any]:
-    """Fetch a subreddit's public rule list."""
-    sr = _subreddit_name(name)
-    payload = _json_get(f"/r/{quote(sr)}/about/rules.json")
-    return {
-        "subreddit": sr,
-        "rules": [
-            {
-                "short_name": r.get("short_name"),
-                "description": r.get("description"),
-                "kind": r.get("kind"),
-                "violation_reason": r.get("violation_reason"),
-                "created_utc": r.get("created_utc"),
-                "priority": r.get("priority"),
-            }
-            for r in payload.get("rules") or []
-        ],
-        "site_rules": payload.get("site_rules") or [],
-    }
-
-
-def posts(
-    name: str,
-    *,
-    sort: str = "hot",
-    time: str = "week",
-    limit: int = 25,
-    after: str | None = None,
-    before: str | None = None,
-) -> dict[str, Any]:
-    """List public posts from a subreddit."""
-    sr = _subreddit_name(name)
-    sort = _ensure_choice(sort, SUBREDDIT_SORTS, "subreddit sort")
-    time = _ensure_choice(time, TIME_FILTERS, "time filter")
-    params = {
-        "limit": _limit(limit),
-        "after": after,
-        "before": before,
-        "t": time if sort in {"top", "controversial"} else None,
-    }
-    payload = _json_get(f"/r/{quote(sr)}/{sort}.json", params=params)
-    items, page = _normalize_post_listing(payload)
-    return {
-        "subreddit": sr,
-        "sort": sort,
-        "time": time if sort in {"top", "controversial"} else None,
-        "limit": _limit(limit),
-        "count": len(items),
-        **page,
-        "posts": items,
-    }
-
-
-def user(username: str) -> dict[str, Any]:
-    """Fetch public Reddit user metadata."""
-    uname = _username(username)
-    payload = _json_get(f"/user/{quote(uname)}/about.json")
-    data = payload.get("data") or {}
-    if not data:
-        raise RuntimeError(f"No user data returned for {uname!r}.")
-    profile_sr = data.get("subreddit") or {}
-    return {
-        "username": data.get("name") or uname,
         "id": data.get("id"),
-        "fullname": f"t2_{data.get('id')}" if data.get("id") else None,
-        "created_utc": data.get("created_utc"),
-        "link_karma": data.get("link_karma"),
-        "comment_karma": data.get("comment_karma"),
-        "total_karma": data.get("total_karma"),
-        "awardee_karma": data.get("awardee_karma"),
-        "awarder_karma": data.get("awarder_karma"),
-        "is_employee": data.get("is_employee"),
-        "is_mod": data.get("is_mod"),
-        "is_gold": data.get("is_gold"),
-        "verified": data.get("verified"),
-        "icon_img": _clean_url(data.get("icon_img") or profile_sr.get("icon_img")),
-        "profile": {
-            "title": profile_sr.get("title"),
-            "public_description": profile_sr.get("public_description"),
-            "display_name_prefixed": profile_sr.get("display_name_prefixed"),
-            "url": _clean_url(profile_sr.get("url")),
-            "subscribers": profile_sr.get("subscribers"),
-            "over_18": profile_sr.get("over_18"),
-        },
+        "display_name": display,
+        "display_name_prefixed": f"r/{display}",
+        "url": f"{BASE_URL}/r/{display}/",
+        "over_18": data.get("nsfw"),
+        "icon_img": icon_img.attrs.get("src") if icon_img else None,
+        "weekly_visitors": _count(page.find("a", data_testid="subscribers-count")),
+        "weekly_contributions": _count(page.find("a", data_testid="active-count")),
     }
 
 
-def user_posts(
-    username: str,
-    *,
-    sort: str = "new",
-    time: str = "all",
-    limit: int = 25,
-    after: str | None = None,
-    before: str | None = None,
-) -> dict[str, Any]:
-    """List a user's submitted posts."""
-    uname = _username(username)
-    sort = _ensure_choice(sort, USER_SORTS, "user sort")
-    time = _ensure_choice(time, TIME_FILTERS, "time filter")
-    payload = _json_get(
-        f"/user/{quote(uname)}/submitted.json",
-        params={
-            "sort": sort,
-            "t": time if sort in {"top", "controversial"} else None,
-            "limit": _limit(limit),
-            "after": after,
-            "before": before,
-        },
-    )
-    items, page = _normalize_post_listing(payload)
-    return {
-        "username": uname,
-        "sort": sort,
-        "time": time if sort in {"top", "controversial"} else None,
-        "limit": _limit(limit),
-        "count": len(items),
-        **page,
-        "posts": items,
-    }
+def posts(name: str, *, limit: int = 25) -> dict[str, Any]:
+    """List the posts in a subreddit's embed feed.
+
+    The embed offers one page in Reddit's default order: no sorting or paging.
+    """
+    sr, page = _subreddit_page(name)
+    items = []
+    for node in page.find_all("div"):
+        if not node.attrs.get("id", "").startswith("embed-feed-post-"):
+            continue
+        meta = _json_attr(node, "data-postdata")
+        if not meta.get("promoted"):
+            items.append(_post_from(node, meta))
+    items = items[: max(1, limit)]
+    return {"subreddit": sr, "count": len(items), "posts": items}
 
 
-def user_comments(
-    username: str,
-    *,
-    sort: str = "new",
-    time: str = "all",
-    limit: int = 25,
-    after: str | None = None,
-    before: str | None = None,
-) -> dict[str, Any]:
-    """List a user's public comments."""
-    uname = _username(username)
-    sort = _ensure_choice(sort, USER_SORTS, "user sort")
-    time = _ensure_choice(time, TIME_FILTERS, "time filter")
-    payload = _json_get(
-        f"/user/{quote(uname)}/comments.json",
-        params={
-            "sort": sort,
-            "t": time if sort in {"top", "controversial"} else None,
-            "limit": _limit(limit),
-            "after": after,
-            "before": before,
-        },
-    )
-    comments = _normalize_comment_listing(payload)
-    page = _listing_data(payload)
-    return {
-        "username": uname,
-        "sort": sort,
-        "time": time if sort in {"top", "controversial"} else None,
-        "limit": _limit(limit),
-        "count": len(comments),
-        "after": page.get("after"),
-        "before": page.get("before"),
-        "dist": page.get("dist"),
-        "comments": comments,
-    }
-
-
-def post(
-    post_or_url: str,
-    *,
-    sort: str = "confidence",
-    limit: int = 100,
-    depth: int | None = None,
-) -> dict[str, Any]:
-    """Fetch a Reddit post and its nested public comment tree."""
-    pid = _post_id(post_or_url)
-    sort = _ensure_choice(sort, COMMENT_SORTS, "comment sort")
-    payload = _json_get(
-        f"/comments/{quote(pid)}.json",
-        params={"sort": sort, "limit": _limit(limit), "depth": depth},
-    )
-    if not isinstance(payload, list) or not payload:
-        raise RuntimeError(f"No post data returned for {pid!r}.")
-    posts_payload = payload[0]
-    comments_payload = payload[1] if len(payload) > 1 else {"kind": "Listing", "data": {}}
-    posts_list, _page = _normalize_post_listing(posts_payload)
-    if not posts_list:
-        raise RuntimeError(f"No post data returned for {pid!r}.")
-    comments = _normalize_comment_listing(comments_payload)
-    return {
-        "id": pid,
-        "sort": sort,
-        "limit": _limit(limit),
-        "depth": depth,
-        "post": posts_list[0],
-        "comment_count": len(comments),
-        "comments": comments,
-    }
-
-
-def search(
-    query: str,
-    *,
-    subreddit: str | None = None,
-    sort: str = "relevance",
-    time: str = "all",
-    limit: int = 25,
-    after: str | None = None,
-    before: str | None = None,
-) -> dict[str, Any]:
-    """Search Reddit globally or inside a subreddit."""
-    if not query.strip():
-        raise ValueError("Search query cannot be empty.")
-    sort = _ensure_choice(sort, SEARCH_SORTS, "search sort")
-    time = _ensure_choice(time, TIME_FILTERS, "time filter")
-    sr = _subreddit_name(subreddit) if subreddit else None
-    path = f"/r/{quote(sr)}/search.json" if sr else "/search.json"
-    payload = _json_get(
-        path,
-        params={
-            "q": query,
-            "restrict_sr": 1 if sr else 0,
-            "sort": sort,
-            "t": time,
-            "limit": _limit(limit),
-            "after": after,
-            "before": before,
-        },
-    )
-    items, page = _normalize_post_listing(payload)
-    return {
-        "query": query,
-        "subreddit": sr,
-        "sort": sort,
-        "time": time,
-        "limit": _limit(limit),
-        "count": len(items),
-        **page,
-        "posts": items,
-    }
+def post(post_or_url: str) -> dict[str, Any]:
+    """Fetch a single post from its embed. Comment threads are not included."""
+    sr, post_id = _post_ref(post_or_url)
+    page = _fetch(f"/r/{sr}/comments/{post_id}/")
+    meta = _screenview(page).get("post") or {}
+    container = page.find("div", id="embed-container")
+    if container is None or not meta:
+        raise RuntimeError(f"Post {post_id!r} was not found or cannot be embedded.")
+    out = _post_from(container, meta)
+    cta = container.find("a", data_testid="cta")
+    match = re.search(r"View ([\d,]+) comment", cta.text()) if cta else None
+    out["num_comments"] = int(match.group(1).replace(",", "")) if match else None
+    return out

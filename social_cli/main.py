@@ -41,7 +41,7 @@ LinkedIn, Reddit, and TikTok.
 Uses each platform's public, unauthenticated endpoints (X syndication,
 Instagram web_profile_info / OpenGraph, Threads web-rendered Relay /
 OpenGraph, Facebook OpenGraph, LinkedIn logged-out pages / guest jobs, Reddit
-.json, TikTok embeds / oEmbed). No API keys required — but data is limited to
+embeds, TikTok embeds / oEmbed). No API keys required — but data is limited to
 what those surfaces expose, and the platforms rate-limit aggressively.
 
 Examples:
@@ -64,9 +64,8 @@ Examples:
   social linkedin jobs "founding engineer" --location "San Francisco"
   social linkedin search "openai" --type companies
   social reddit subreddit python
-  social reddit posts python --sort top --time week --limit 25
+  social reddit posts python --limit 10
   social reddit post https://www.reddit.com/r/python/comments/...
-  social reddit search "python packaging" --subreddit python
   social tiktok profile tiktok
   social tiktok videos tiktok --limit 10
   social tiktok video https://www.tiktok.com/@scout2015/video/6718335390845095173
@@ -77,7 +76,7 @@ Global flags:
 Listing commands:
   -n / --limit N  Cap the number of items returned (Threads tabs/search,
                   Facebook photos/videos, LinkedIn jobs/search, Reddit
-                  listings/search, TikTok videos).
+                  posts, TikTok videos).
   -a / --all      Facebook photos/videos only: drive headless Chromium
                   (Playwright) to scroll for more than the server-rendered
                   first batch. Requires the optional \\[browser] extra:
@@ -153,19 +152,13 @@ sign-in gated.
 """
 
 _REDDIT_HELP = """\
-Reddit lookups via public logged-out .json endpoints.
+Reddit lookups via public embed pages (embed.reddit.com).
 
-  subreddit      — subreddit metadata incl. counts, icons, posting settings
-  rules          — subreddit rules and site rules
-  posts          — subreddit listings: hot/new/top/rising/controversial
-  user           — public user metadata + karma/profile fields
-  user-posts     — a user's submitted posts
-  user-comments  — a user's public comments
-  post           — post metadata + nested comments
-  search         — global or subreddit-scoped post search
+  subreddit  — name, icon, weekly visitors / contributions
+  posts      — the subreddit's default feed, one page (no sorting or paging)
+  post       — a single post: text, score, comment count, images, video
 
-No OAuth token is required. Private/quarantined/gated communities may return
-less data or fail depending on Reddit's logged-out surface.
+Embeds do not cover users, search, rules or comment threads.
 """
 
 _TT_HELP = """\
@@ -237,9 +230,7 @@ AllOpt = typer.Option(
     help="Scroll a headless Chromium (Playwright) past the server-rendered "
          "first batch. Needs the \\[browser] extra. Adds ~25s of latency.",
 )
-RedditLimitOpt = typer.Option(25, "--limit", "-n", help="Max Reddit items to return (1-100).")
-RedditSortOpt = typer.Option("hot", "--sort", "-s", help="Reddit listing sort.")
-RedditTimeOpt = typer.Option("week", "--time", "-t", help="Reddit time filter.")
+RedditLimitOpt = typer.Option(25, "--limit", "-n", help="Max posts to return.")
 LimitOpt = typer.Option(24, "--limit", "-n", help="Max items to return.")
 
 
@@ -845,8 +836,8 @@ def reddit_subreddit(
 ) -> None:
     """Fetch public subreddit metadata.
 
-    Returns title, public description, subscriber / active-user counts, icons,
-    banner images, content settings, flair/wiki settings, and visibility flags.
+    Returns the name, icon, weekly visitors, weekly contributions and NSFW flag
+    shown in the subreddit's embed.
 
     Examples:
 
@@ -856,24 +847,6 @@ def reddit_subreddit(
     _run(reddit.subreddit, name, json=json, title=f"Reddit subreddit: {name}")
 
 
-@reddit_app.command("rules")
-def reddit_rules(
-    name: str = typer.Argument(
-        ...,
-        help="Subreddit name, r/name path, or full Reddit URL.",
-        metavar="SUBREDDIT",
-    ),
-    json: bool = JsonOpt,
-) -> None:
-    """Fetch a subreddit's public rule list.
-
-    Example:
-
-      social reddit rules python
-    """
-    _run(reddit.rules, name, json=json, title=f"Reddit rules: {name}")
-
-
 @reddit_app.command("posts")
 def reddit_posts(
     name: str = typer.Argument(
@@ -881,109 +854,22 @@ def reddit_posts(
         help="Subreddit name, r/name path, or full Reddit URL.",
         metavar="SUBREDDIT",
     ),
-    sort: str = RedditSortOpt,
-    time_filter: str = RedditTimeOpt,
     limit: int = RedditLimitOpt,
-    after: str | None = typer.Option(None, "--after", help="Reddit fullname cursor."),
-    before: str | None = typer.Option(None, "--before", help="Reddit fullname cursor."),
     json: bool = JsonOpt,
 ) -> None:
-    """List public posts from a subreddit.
+    """List posts from a subreddit's default feed.
 
-    Sorts: hot, new, top, rising, controversial. The --time filter applies
-    to top and controversial: hour, day, week, month, year, all.
+    The embed serves a single page of roughly 20 posts; it cannot be sorted or
+    paged.
 
     Examples:
 
       social reddit posts python
-      social reddit posts python --sort top --time month --limit 50 --json
+      social reddit posts python --limit 5 --json
     """
     _run(
-        lambda sr: reddit.posts(
-            sr, sort=sort, time=time_filter, limit=limit, after=after, before=before
-        ),
+        lambda sr: reddit.posts(sr, limit=limit),
         name, json=json, title=f"Reddit posts: r/{name}",
-    )
-
-
-@reddit_app.command("user")
-def reddit_user(
-    username: str = typer.Argument(
-        ...,
-        help="Reddit username, u/name path, /user/name path, or full URL.",
-        metavar="USERNAME",
-    ),
-    json: bool = JsonOpt,
-) -> None:
-    """Fetch public Reddit user metadata.
-
-    Returns karma totals, account flags, avatar, and the user's profile
-    subreddit metadata when Reddit exposes it.
-
-    Example:
-
-      social reddit user spez
-    """
-    _run(reddit.user, username, json=json, title=f"Reddit user: u/{username}")
-
-
-@reddit_app.command("user-posts")
-def reddit_user_posts(
-    username: str = typer.Argument(
-        ...,
-        help="Reddit username, u/name path, /user/name path, or full URL.",
-        metavar="USERNAME",
-    ),
-    sort: str = typer.Option("new", "--sort", "-s", help="new, hot, top, controversial."),
-    time_filter: str = typer.Option(
-        "all", "--time", "-t", help="hour, day, week, month, year, all."
-    ),
-    limit: int = RedditLimitOpt,
-    after: str | None = typer.Option(None, "--after", help="Reddit fullname cursor."),
-    before: str | None = typer.Option(None, "--before", help="Reddit fullname cursor."),
-    json: bool = JsonOpt,
-) -> None:
-    """List a user's submitted posts.
-
-    Example:
-
-      social reddit user-posts spez --limit 20
-    """
-    _run(
-        lambda u: reddit.user_posts(
-            u, sort=sort, time=time_filter, limit=limit, after=after, before=before
-        ),
-        username, json=json, title=f"Reddit user posts: u/{username}",
-    )
-
-
-@reddit_app.command("user-comments")
-def reddit_user_comments(
-    username: str = typer.Argument(
-        ...,
-        help="Reddit username, u/name path, /user/name path, or full URL.",
-        metavar="USERNAME",
-    ),
-    sort: str = typer.Option("new", "--sort", "-s", help="new, hot, top, controversial."),
-    time_filter: str = typer.Option(
-        "all", "--time", "-t", help="hour, day, week, month, year, all."
-    ),
-    limit: int = RedditLimitOpt,
-    after: str | None = typer.Option(None, "--after", help="Reddit fullname cursor."),
-    before: str | None = typer.Option(None, "--before", help="Reddit fullname cursor."),
-    json: bool = JsonOpt,
-) -> None:
-    """List a user's public comments.
-
-    Example:
-
-      social reddit user-comments spez --sort top --time year
-    """
-    _run(
-        lambda u: reddit.user_comments(
-            u, sort=sort, time=time_filter, limit=limit, after=after, before=before
-        ),
-        username, json=json, title=f"Reddit user comments: u/{username}",
     )
 
 
@@ -994,68 +880,19 @@ def reddit_post(
         help="Post ID, t3_ fullname, or full Reddit comments URL.",
         metavar="POST_OR_URL",
     ),
-    sort: str = typer.Option(
-        "confidence",
-        "--sort", "-s",
-        help="Comment sort: confidence, top, new, controversial, old, qa, live.",
-    ),
-    limit: int = typer.Option(100, "--limit", "-n", help="Max comments to request (1-100)."),
-    depth: int | None = typer.Option(None, "--depth", help="Max nested comment depth."),
     json: bool = JsonOpt,
 ) -> None:
-    """Fetch a Reddit post and nested comments.
+    """Fetch a single Reddit post.
 
-    Returns normalized post metadata, rich media fields (preview images,
-    Reddit video, gallery, embeds), and a nested comment tree including
-    `more` placeholders when Reddit omits deeper branches.
+    Returns title, author, text, score, comment count, images and video URLs.
+    The comments themselves are not available.
 
     Examples:
 
-      social reddit post 1abcde
+      social reddit post z1c9z
       social reddit post https://www.reddit.com/r/python/comments/... --json
     """
-    _run(
-        lambda ref: reddit.post(ref, sort=sort, limit=limit, depth=depth),
-        post_or_url, json=json, title="Reddit post",
-    )
-
-
-@reddit_app.command("search")
-def reddit_search(
-    query: str = typer.Argument(..., help="Search query.", metavar="QUERY"),
-    subreddit: str | None = typer.Option(
-        None, "--subreddit", "-r", help="Restrict search to this subreddit."
-    ),
-    sort: str = typer.Option(
-        "relevance", "--sort", "-s", help="relevance, hot, top, new, comments."
-    ),
-    time_filter: str = typer.Option(
-        "all", "--time", "-t", help="hour, day, week, month, year, all."
-    ),
-    limit: int = RedditLimitOpt,
-    after: str | None = typer.Option(None, "--after", help="Reddit fullname cursor."),
-    before: str | None = typer.Option(None, "--before", help="Reddit fullname cursor."),
-    json: bool = JsonOpt,
-) -> None:
-    """Search Reddit globally or inside a subreddit.
-
-    Examples:
-
-      social reddit search "python packaging"
-      social reddit search "release" --subreddit python --sort new --limit 10
-    """
-    _run(
-        lambda q: reddit.search(
-            q,
-            subreddit=subreddit,
-            sort=sort,
-            time=time_filter,
-            limit=limit,
-            after=after,
-            before=before,
-        ),
-        query, json=json, title=f"Reddit search: {query}",
-    )
+    _run(reddit.post, post_or_url, json=json, title="Reddit post")
 
 
 @tt_app.command("profile")

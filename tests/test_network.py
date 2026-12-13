@@ -233,7 +233,7 @@ def test_linkedin_company_jobs_live():
 @pytest.fixture(scope="module")
 def reddit_posts_data():
     try:
-        return reddit.posts("python", sort="hot", limit=5)
+        return reddit.posts("python", limit=5)
     except Exception as e:  # noqa: BLE001
         _skip_on_transient(e)
 
@@ -244,37 +244,28 @@ def test_reddit_subreddit_live():
     except Exception as e:  # noqa: BLE001
         _skip_on_transient(e)
     assert data["display_name"].lower() == "python"
-    assert data["subscribers"] > 100_000
-    assert data["url"] == "https://www.reddit.com/r/Python/" or data["url"].lower().endswith("/r/python/")
+    assert data["weekly_visitors"] > 0
 
 
 def test_reddit_posts_live(reddit_posts_data):
-    assert reddit_posts_data["subreddit"] == "python"
     assert reddit_posts_data["count"] > 0
     first = reddit_posts_data["posts"][0]
     assert first["id"]
     assert first["title"]
+    assert first["author"]
     assert first["permalink"].startswith("https://www.reddit.com/r/")
-    assert "media" in first
 
 
-def test_reddit_post_live(reddit_posts_data):
-    post_id = reddit_posts_data["posts"][0]["id"]
+def test_reddit_post_live():
     try:
-        data = reddit.post(post_id, limit=5)
+        data = reddit.post("z1c9z")
     except Exception as e:  # noqa: BLE001
         _skip_on_transient(e)
-    assert data["post"]["id"] == post_id
-    assert isinstance(data["comments"], list)
-
-
-def test_reddit_search_live():
-    try:
-        data = reddit.search("python packaging", subreddit="python", limit=5)
-    except Exception as e:  # noqa: BLE001
-        _skip_on_transient(e)
-    assert data["subreddit"] == "python"
-    assert isinstance(data["posts"], list)
+    assert data["author"] == "PresidentObama"
+    assert data["subreddit"] == "IAmA"
+    assert data["score"] > 100_000
+    assert data["num_comments"] > 10_000
+    assert "Barack Obama" in data["body"]
 
 
 # ---------------------------------------------------------------- TikTok
