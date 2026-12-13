@@ -13,6 +13,8 @@ Layout:
     social linkedin business openai
     social reddit subreddit python
     social reddit post https://www.reddit.com/r/python/comments/...
+    social tiktok profile @user
+    social tiktok video https://www.tiktok.com/@user/video/123
 """
 
 from __future__ import annotations
@@ -27,20 +29,20 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from . import facebook, instagram, linkedin, reddit, threads, x
+from . import facebook, instagram, linkedin, reddit, threads, tiktok, x
 from .http import FetchError
 
 DEFAULT_INSTALL_DIR = Path.home() / ".local" / "bin"
 
 _ROOT_HELP = """\
 Fetch public profile and post info from X, Instagram, Threads, Facebook,
-LinkedIn, and Reddit.
+LinkedIn, Reddit, and TikTok.
 
 Uses each platform's public, unauthenticated endpoints (X syndication,
 Instagram web_profile_info / OpenGraph, Threads web-rendered Relay /
 OpenGraph, Facebook OpenGraph, LinkedIn logged-out pages / guest jobs, Reddit
-.json). No API keys required — but data is limited
-to what those surfaces expose, and the platforms rate-limit aggressively.
+.json, TikTok embeds / oEmbed). No API keys required — but data is limited to
+what those surfaces expose, and the platforms rate-limit aggressively.
 
 Examples:
 
@@ -65,17 +67,20 @@ Examples:
   social reddit posts python --sort top --time week --limit 25
   social reddit post https://www.reddit.com/r/python/comments/...
   social reddit search "python packaging" --subreddit python
+  social tiktok profile tiktok
+  social tiktok videos tiktok --limit 10
+  social tiktok video https://www.tiktok.com/@scout2015/video/6718335390845095173
 
 Global flags:
   -j / --json   Emit raw JSON instead of a rich table (works on any subcommand).
 
 Listing commands:
-  -n / --limit N  Cap Threads posts/replies/media/reposts/search and Facebook
-                  photos/videos.
+  -n / --limit N  Cap the number of items returned (Threads tabs/search,
+                  Facebook photos/videos, LinkedIn jobs/search, Reddit
+                  listings/search, TikTok videos).
   -a / --all      Facebook photos/videos only: drive headless Chromium
                   (Playwright) to scroll for more than the server-rendered
-                  first batch. Requires the optional
-                  \\[browser] extra:
+                  first batch. Requires the optional \\[browser] extra:
                       pip install '.\\[browser]' && playwright install chromium
 
 Setup:
@@ -163,6 +168,17 @@ No OAuth token is required. Private/quarantined/gated communities may return
 less data or fail depending on Reddit's logged-out surface.
 """
 
+_TT_HELP = """\
+TikTok lookups via public creator/video embeds and oEmbed.
+
+  profile  — creator stats, avatar, bio, and embed-visible recent videos
+  videos   — the recent videos exposed by the creator profile embed
+  video    — rich video/image-post details by URL or bare numeric video ID
+
+TikTok often login-gates normal profile/video pages. These commands use the
+public embed surfaces first and include official oEmbed markup when available.
+"""
+
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
@@ -174,12 +190,14 @@ threads_app = typer.Typer(no_args_is_help=True, help=_THREADS_HELP)
 fb_app = typer.Typer(no_args_is_help=True, help=_FB_HELP)
 li_app = typer.Typer(no_args_is_help=True, help=_LI_HELP)
 reddit_app = typer.Typer(no_args_is_help=True, help=_REDDIT_HELP)
+tt_app = typer.Typer(no_args_is_help=True, help=_TT_HELP)
 app.add_typer(x_app, name="x")
 app.add_typer(ig_app, name="instagram")
 app.add_typer(threads_app, name="threads")
 app.add_typer(fb_app, name="facebook")
 app.add_typer(li_app, name="linkedin")
 app.add_typer(reddit_app, name="reddit")
+app.add_typer(tt_app, name="tiktok")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -1038,6 +1056,84 @@ def reddit_search(
         ),
         query, json=json, title=f"Reddit search: {query}",
     )
+
+
+@tt_app.command("profile")
+def tt_profile(
+    username: str = typer.Argument(
+        ...,
+        help="TikTok handle, with or without leading '@' (e.g. 'tiktok' or '@scout2015').",
+        metavar="USERNAME",
+    ),
+    json: bool = JsonOpt,
+) -> None:
+    """Fetch a TikTok creator profile.
+
+    Returns profile identity, counts exposed by the public creator embed,
+    avatar URLs, bio/signature, and the recent videos that TikTok includes
+    in profile embeds. Private / underage accounts may only return oEmbed
+    metadata, or may not be embeddable at all.
+
+    Example:
+
+      social tiktok profile tiktok
+      social tiktok profile @scout2015 --json
+    """
+    _run(tiktok.profile, username, json=json, title=f"TikTok: @{username.lstrip('@')}")
+
+
+@tt_app.command("videos")
+def tt_videos(
+    username: str = typer.Argument(
+        ...,
+        help="TikTok handle, with or without leading '@'.",
+        metavar="USERNAME",
+    ),
+    limit: int = typer.Option(10, "--limit", "-n", help="Max videos to return."),
+    json: bool = JsonOpt,
+) -> None:
+    """List recent videos exposed by a TikTok creator embed.
+
+    TikTok's creator profile embed currently exposes a selection of up to
+    ten recent videos. Each item includes the TikTok URL, description, cover
+    URLs, dimensions, play count, and a direct signed MP4 URL when TikTok
+    includes one in the embed payload.
+
+    Example:
+
+      social tiktok videos scout2015
+      social tiktok videos scout2015 --limit 5 --json
+    """
+    _run(
+        lambda u: tiktok.videos(u, limit=limit),
+        username, json=json, title=f"TikTok videos: @{username.lstrip('@')}",
+    )
+
+
+@tt_app.command("video")
+def tt_video(
+    url_or_id: str = typer.Argument(
+        ...,
+        help="Full TikTok video URL, embed URL, or bare numeric video ID.",
+        metavar="URL_OR_ID",
+    ),
+    json: bool = JsonOpt,
+) -> None:
+    """Fetch a TikTok video or image post by URL or numeric ID.
+
+    TikTok now client-renders video embeds and login-gates video pages, so a
+    bare ID returns official oEmbed data only. A full @user/video URL for one
+    of the creator's ~10 most recent videos is enriched from the creator
+    embed: description, author stats, play count, covers, signed MP4 URL.
+    Older layouts with server-rendered video data are still parsed when
+    TikTok serves them (music, hashtags, image-post carousels, durations).
+
+    Examples:
+
+      social tiktok video https://www.tiktok.com/@scout2015/video/6718335390845095173
+      social tiktok video 6718335390845095173 --json
+    """
+    _run(tiktok.video, url_or_id, json=json, title=f"TikTok video: {url_or_id}")
 
 
 def _entrypoint_path() -> Path:

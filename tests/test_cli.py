@@ -6,7 +6,7 @@ import json as jsonlib
 
 from typer.testing import CliRunner
 
-from social_cli import facebook, instagram, linkedin, main, reddit, threads, x
+from social_cli import facebook, instagram, linkedin, main, reddit, threads, tiktok, x
 from tests.conftest import FakeResponse
 
 runner = CliRunner()
@@ -21,6 +21,7 @@ def test_root_shows_subcommands():
     assert "facebook" in result.stdout
     assert "linkedin" in result.stdout
     assert "reddit" in result.stdout
+    assert "tiktok" in result.stdout
 
 
 def test_x_profile_json(monkeypatch):
@@ -246,6 +247,36 @@ def test_x_profile_runtime_error_exits_1(monkeypatch):
     monkeypatch.setattr(x, "get", lambda url, **kw: FakeResponse(text="<html></html>"))
     result = runner.invoke(main.app, ["x", "profile", "ghost"])
     assert result.exit_code == 1
+
+
+def test_tiktok_profile_json(monkeypatch):
+    monkeypatch.setattr(
+        tiktok,
+        "profile",
+        lambda username: {
+            "username": username.lstrip("@"),
+            "followers": 123,
+            "recent_videos": [{"id": "1"}],
+        },
+    )
+    result = runner.invoke(main.app, ["tiktok", "profile", "@alice", "--json"])
+    assert result.exit_code == 0, result.stdout
+    data = jsonlib.loads(result.stdout)
+    assert data["username"] == "alice"
+    assert data["followers"] == 123
+
+
+def test_tiktok_video_json(monkeypatch):
+    monkeypatch.setattr(
+        tiktok,
+        "video",
+        lambda url_or_id: {"id": url_or_id, "description": "hello"},
+    )
+    result = runner.invoke(main.app, ["tiktok", "video", "123", "--json"])
+    assert result.exit_code == 0, result.stdout
+    data = jsonlib.loads(result.stdout)
+    assert data["id"] == "123"
+    assert data["description"] == "hello"
 
 
 # ----------------------------------------------------------------- install/uninstall

@@ -2,7 +2,8 @@
 
 A small Python CLI to fetch public profile, post, business, search, and job
 info from **X / Twitter**, **Instagram**, **Threads**, **Facebook**,
-**LinkedIn**, and **Reddit**. Built with [typer](https://typer.tiangolo.com/) and
+**LinkedIn**, **Reddit**, and **TikTok**. Built with
+[typer](https://typer.tiangolo.com/) and
 [curl_cffi](https://github.com/yifeikong/curl_cffi) (impersonates a real Chrome
 to slip past basic anti-bot filters).
 
@@ -94,6 +95,12 @@ social reddit user-posts spez --limit 20
 social reddit user-comments spez --sort top --time year
 social reddit post https://www.reddit.com/r/python/comments/...
 social reddit search "python packaging" --subreddit python --sort new
+
+# TikTok
+social tiktok profile scout2015
+social tiktok videos scout2015 --limit 10
+social tiktok video https://www.tiktok.com/@scout2015/video/6718335390845095173
+social tiktok video 6718335390845095173       # bare video ID
 ```
 
 Add `--json` / `-j` to any command for raw JSON instead of the rich table.
@@ -155,6 +162,15 @@ nested comments, and global or subreddit-scoped search. Posts include rich media
 normalization for preview images, galleries, Reddit-hosted video, embeds,
 crossposts, flair, score/comment counts, and safety flags.
 
+**TikTok** — creator profiles through public embed pages: handle, nickname,
+bio/signature, verification state, follower/following/like/video counts, avatar
+URLs, and up to 10 recent embed-visible videos with covers, dimensions, play
+counts, and signed MP4 URLs when exposed. `video` takes a full URL or bare
+numeric ID. TikTok now client-renders video embeds and login-gates video pages,
+so a bare ID returns only official oEmbed data (id + embed markup); a full
+`@user/video/<id>` URL for a recent video is enriched from the creator embed
+with description, author stats, play count, covers, and a signed MP4 URL.
+
 ## Caveats
 
 These are all unauthenticated, public-only paths:
@@ -173,10 +189,13 @@ These are all unauthenticated, public-only paths:
 - **Reddit** serves public logged-out `.json`, but refuses it (HTTP 403) from
   some networks/IPs and under volume; private, quarantined, or gated
   communities can also fail or return thinner payloads.
+- **TikTok** login-gates normal profile/video pages and client-renders video
+  embeds; this CLI uses the public creator embed plus official oEmbed, so
+  single-video data is thin and direct media URLs are signed and expire.
 
 For real volume or richer fields (private accounts, full timelines, official
 Threads account data, native MP4 URLs on FB videos, authenticated Reddit
-actions), use the official APIs with a token.
+actions, non-expiring TikTok media URLs), use the official APIs with a token.
 
 ## Development
 

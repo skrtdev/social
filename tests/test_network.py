@@ -1,4 +1,4 @@
-"""Real-network smoke tests against live X, Instagram, Threads, Facebook, LinkedIn, and Reddit endpoints.
+"""Real-network smoke tests against live X, Instagram, Threads, Facebook, LinkedIn, Reddit, and TikTok endpoints.
 
 Opt-in only. Run with:
 
@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from social_cli import facebook, instagram, linkedin, reddit, threads, x
+from social_cli import facebook, instagram, linkedin, reddit, threads, tiktok, x
 from social_cli.http import FetchError
 
 pytestmark = pytest.mark.network
@@ -275,3 +275,62 @@ def test_reddit_search_live():
         _skip_on_transient(e)
     assert data["subreddit"] == "python"
     assert isinstance(data["posts"], list)
+
+
+# ---------------------------------------------------------------- TikTok
+
+
+@pytest.fixture(scope="module")
+def tiktok_profile_data():
+    try:
+        return tiktok.profile("scout2015")
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+
+
+def test_tiktok_profile_live(tiktok_profile_data):
+    assert tiktok_profile_data["username"] == "scout2015"
+    assert "Scout" in (tiktok_profile_data["name"] or "")
+    assert isinstance(tiktok_profile_data["recent_videos"], list)
+    assert tiktok_profile_data.get("embed", {}).get("provider_name") == "TikTok"
+    if tiktok_profile_data["source"] == "embed_page":
+        assert isinstance(tiktok_profile_data["followers"], int)
+        assert tiktok_profile_data["followers"] > 1_000_000
+
+
+def test_tiktok_videos_live(tiktok_profile_data):
+    try:
+        data = tiktok.videos("scout2015", limit=3)
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["username"] == "scout2015"
+    assert data["count"] <= 3
+    assert isinstance(data["videos"], list)
+    if data["videos"]:
+        first = data["videos"][0]
+        assert first["id"].isdigit()
+        assert first["url"].startswith("https://www.tiktok.com/@scout2015/video/")
+
+
+def test_tiktok_video_live():
+    # TikTok's video embed is client-rendered and the video page is login-gated,
+    # so a bare id only yields oEmbed data.
+    try:
+        data = tiktok.video("6718335390845095173")
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["id"] == "6718335390845095173"
+    assert data.get("embed", {}).get("provider_name") == "TikTok"
+
+
+def test_tiktok_recent_video_enriched_live(tiktok_profile_data):
+    recent = tiktok_profile_data["recent_videos"]
+    if not recent:
+        pytest.skip("creator embed returned no recent videos")
+    try:
+        data = tiktok.video(recent[0]["url"])
+    except Exception as e:  # noqa: BLE001
+        _skip_on_transient(e)
+    assert data["id"] == recent[0]["id"]
+    assert data["author"]["username"] == "scout2015"
+    assert data["source"] in {"embed_page", "oembed+creator_embed"}
