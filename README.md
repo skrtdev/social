@@ -51,6 +51,7 @@ social x tweet 20
 
 # Instagram
 social instagram profile instagram
+social instagram profile https://www.instagram.com/associazione.sud/ -j
 social instagram post DYkrf_cS9-t        # bare shortcode
 social instagram post https://www.instagram.com/p/DYkrf_cS9-t/
 
@@ -162,10 +163,17 @@ social reddit comments --html discussion.html -n 100 -j
 (MP4 bitrates + HLS), best-MP4 convenience field, duration, aspect ratio,
 alt text, entities (hashtags, mentions, expanded URLs).
 
-**Instagram profiles** — bio, counts, and the ~12 most recent posts with
-`display_url`, `video_url`, every `thumbnail_resources` resolution, carousel
-children (each with their own media URLs), `product_type` (so you can tell
-reels apart from feed posts), accessibility captions.
+**Instagram profiles** — profile URLs load the public page directly over HTTP.
+The CLI reads the first grid in display order (typically 12 posts), including
+pinned posts and collaborations. Handles first try the profile API, then the
+public page if the API is unavailable. The profile embed can add engagement
+counts, timestamps and carousel images to matching posts or supply a smaller
+feed when the grid is absent. The `source` field identifies the data used
+(e.g. `profile+embed`). Each post includes its own Instagram URL.
+
+`posts` is the account's total. `recent_posts` contains only the public sample.
+With metadata alone (`og`), this list is empty. `count_labels` preserves
+displayed values such as `13K`, which can differ from the account data.
 
 **Instagram posts** — LD+JSON path with images, videos, carousel walking;
 falls back to OpenGraph metadata (which is what IG currently serves to
@@ -226,8 +234,8 @@ with description, author stats, play count, covers, and a signed MP4 URL.
 The default HTTP paths are unauthenticated:
 
 - **X** rate-limits the syndication endpoint aggressively per-IP.
-- **Instagram** sometimes serves `_a=1` JSON, sometimes only OpenGraph; both
-  paths are supported.
+- **Instagram** sometimes exposes only public page metadata. Requests that
+  receive HTTP 403 or 429 stop immediately.
 - **Threads** redirects legacy `threads.net` URLs to `threads.com` and exposes
   only the first logged-out server-rendered batch for profile tabs/search.
   Official Threads API access requires OAuth and is oriented around connected

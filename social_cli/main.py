@@ -98,7 +98,7 @@ X / Twitter lookups via the public syndication endpoints.
 """
 
 _IG_HELP = """\
-Instagram lookups via web_profile_info and post LD+JSON/OpenGraph.
+Instagram lookups via web_profile_info, public embeds, and LD+JSON/OpenGraph.
 
   profile  — bio, counts, recent posts with display_url + video_url +
              carousel children + thumbnail variants
@@ -296,23 +296,25 @@ def x_tweet(
 def ig_profile(
     username: str = typer.Argument(
         ...,
-        help="Instagram username, with or without leading '@' (e.g. 'instagram').",
-        metavar="USERNAME",
+        help="Instagram handle, @username, or profile URL.",
+        metavar="USERNAME_OR_URL",
     ),
     json: bool = JsonOpt,
 ) -> None:
     """Fetch an Instagram profile.
 
-    Returns bio, counts, profile pic, and ~12 recent posts. Each post
-    includes display_url, thumbnail_src, video_url (when applicable), all
-    thumbnail resolutions, carousel children, and accessibility caption.
+    Profile links load the public grid in display order, including pinned
+    and collaborative posts. The embed can add engagement counts, dates
+    and carousel images. Private or restricted profiles can omit posts.
 
     Example:
 
       social instagram profile instagram
       social instagram profile @natgeo --json
+      social instagram profile https://www.instagram.com/associazione.sud/ -j
     """
-    _run(instagram.profile, username, json=json, title=f"Instagram: @{username.lstrip('@')}")
+    title = "Instagram profile" if "/" in username else f"Instagram: @{username.lstrip('@')}"
+    _run(instagram.profile, username, json=json, title=title)
 
 
 @ig_app.command("post")

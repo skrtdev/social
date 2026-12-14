@@ -7,6 +7,7 @@ import json as jsonlib
 import pytest
 
 from social_cli import instagram
+from social_cli.http import FetchError
 from tests.conftest import FakeResponse
 
 
@@ -158,6 +159,78 @@ def test_profile_raises_on_missing_user(patch_get):
         instagram.profile("ghost")
 
 
+def test_profile_uses_public_page_on_api_404(patch_get):
+    def factory(url, kwargs):
+        if url == instagram.WEB_PROFILE:
+            raise FetchError(url, 404)
+        if url == "https://www.instagram.com/student.club/embed/":
+            raise FetchError(url, 404)
+        assert url == "https://www.instagram.com/student.club/"
+        return FakeResponse(text=(
+            '<head><meta property="og:type" content="profile">'
+            '<meta property="og:title" content="Student &amp; Club (&#064;student.club) • Instagram">'
+            '<meta property="og:image" content="https://img/club.jpg">'
+            '<meta property="og:description" content="13K Followers, 1,482 Following, 1 Post - See Instagram photos">'
+            '<meta content="13K Followers, 1,482 Following, 1 Post - Student &amp; Club '
+            '(@student.club) on Instagram: &quot;One &amp; two\n100 followers!&quot;" name="description">'
+            '</head><script>{"page_id":"profilePage_123"}</script>'
+        ))
+
+    patch_get(instagram, factory)
+    out = instagram.profile("@student.club")
+    assert out["username"] == "student.club"
+    assert out["full_name"] == "Student & Club"
+    assert out["id"] == "123"
+    assert out["biography"] == "One & two\n100 followers!"
+    assert out["followers"] == 13_000
+    assert out["following"] == 1_482
+    assert out["posts"] == 1
+    assert out["count_labels"]["followers"] == "13K"
+    assert out["profile_pic"] == "https://img/club.jpg"
+    assert out["recent_posts"] == []
+    assert out["is_private"] is None
+    assert out["is_verified"] is None
+    assert out["source"] == "og"
+
+
+@pytest.mark.parametrize("api_body", ['{"data":null}', "<html></html>"])
+def test_profile_metadata_only_does_not_invent_bio_or_counts(patch_get, api_body):
+    def factory(url, kwargs):
+        if url == instagram.WEB_PROFILE:
+            return FakeResponse(text=api_body)
+        return FakeResponse(text=(
+            '<meta property="og:title" content="Club (@club) • Instagram">'
+            '<meta property="og:description" content="1.2M Followers, 0 Posts - See Instagram photos">'
+        ))
+
+    patch_get(instagram, factory)
+    out = instagram.profile("club")
+    assert out["biography"] is None
+    assert out["followers"] == 1_200_000
+    assert out["following"] is None
+    assert out["posts"] == 0
+
+
+@pytest.mark.parametrize("title", ["Log in • Instagram", "Different (@other) • Instagram"])
+def test_profile_rejects_unrelated_page(patch_get, title):
+    patch_get(instagram, lambda url, kwargs: FakeResponse(
+        text=f'<meta property="og:title" content="{title}">'
+    ))
+    with pytest.raises(RuntimeError, match="No profile data"):
+        instagram.profile("club")
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_profile_respects_http_access_errors(patch_get, status):
+    def factory(url, kwargs):
+        assert url == instagram.WEB_PROFILE
+        raise FetchError(url, status)
+
+    patch_get(instagram, factory)
+    with pytest.raises(FetchError):
+        instagram.profile("club")
+
+
 def _post_html(ld_obj) -> str:
     return (
         "<html><body>"
@@ -283,3 +356,171 @@ def test_post_falls_back_to_og_metadata(patch_get):
     assert "hello world" in (out["caption"] or "")
     assert out["author"]["username"] == "Alice"
     assert out["media"] == ["https://img/zzz.jpg"]
+
+
+def _embed_page(username, owner_id=123):
+    caption = 'Ciao "SUD" 🎓\nNext line'
+    media = {
+        "__typename": "GraphImage", "shortcode": "AbC_123",
+        "edge_media_to_caption": {"edges": [{"node": {"text": caption}}]},
+        "edge_liked_by": {"count": 54}, "display_url": "https://img/cover.jpg",
+        "display_resources": [{"src": "https://img/small.jpg", "config_width": 150}],
+    }
+    context = {
+        "type": "Profile", "username": username, "owner_id": owner_id, "is_verified": False,
+        "graphql_media": [{"shortcode_media": media}, None, {"shortcode_media": None}],
+    }
+    data = {"isProfileEmbed": True, "contextJSON": jsonlib.dumps({"context": context})}
+    return f"<script>handle({jsonlib.dumps(data)});</script>"
+
+
+def test_profile_link_uses_public_embed_when_grid_missing(patch_get):
+    from typer.testing import CliRunner
+    from social_cli import main
+
+    url = "https://www.instagram.com/associazione.sud/"
+    calls = []
+
+    def factory(endpoint, kwargs):
+        calls.append(endpoint)
+        if endpoint == url:
+            assert "X-IG-App-ID" not in kwargs["headers"]
+            return FakeResponse(text=(
+                '<meta property="og:title" content="SUD (@associazione.sud) • Instagram">'
+                '<meta property="og:description" content="5,261 Followers, 1,497 Following, 569 Posts">'
+                '<script>{"page_id":"profilePage_123"}</script>'
+            ))
+        assert endpoint == url + "embed/"
+        return FakeResponse(text=_embed_page("associazione.sud"))
+
+    patch_get(instagram, factory)
+    result = CliRunner().invoke(main.app, ["instagram", "profile", url + "?igsh=abc#top", "-j"])
+    assert result.exit_code == 0, result.output
+    assert calls == [url, url + "embed/"]
+    data = jsonlib.loads(result.stdout)
+    assert data["username"] == "associazione.sud"
+    assert data["posts"] == 569
+    assert data["source"] == "og+embed"
+    assert data["is_verified"] is False
+    post, = data["recent_posts"]
+    assert post["url"] == "https://www.instagram.com/p/AbC_123/"
+    assert post["caption"] == 'Ciao "SUD" 🎓\nNext line'
+    assert post["likes"] == 54
+    assert post["thumbnail_variants"][0]["config_width"] == 150
+
+
+@pytest.mark.parametrize("value", [
+    "https://www.instagram.com/p/ABC/", "https://www.instagram.com/reel/XYZ/",
+    "https://example.com/club/", "", "..",
+])
+def test_bad_profile_links_rejected_before_fetch(value, patch_get):
+    patch_get(instagram, lambda *args: pytest.fail("unexpected request"))
+    with pytest.raises(ValueError):
+        instagram.profile(value)
+
+
+@pytest.mark.parametrize("embed, expected", [
+    (_embed_page("instagram", 25025320), 1),
+    (_embed_page("wrong", 25025320), 0),
+    (_embed_page("instagram", 42), 0),
+    ('<script>{"contextJSON":"oops"}</script>', 0),
+])
+def test_api_empty_feed_only_accepts_matching_embed(patch_get, embed, expected):
+    payload = _profile_payload()
+    payload["data"]["user"]["edge_owner_to_timeline_media"]["edges"] = []
+
+    def factory(url, kwargs):
+        if url == instagram.WEB_PROFILE:
+            return FakeResponse(_json=payload)
+        assert url == "https://www.instagram.com/instagram/embed/"
+        return FakeResponse(text=embed)
+
+    patch_get(instagram, factory)
+    data = instagram.profile("@instagram")
+    assert data["biography"] == "bio" and data["is_verified"] is True
+    assert len(data["recent_posts"]) == expected
+
+
+@pytest.mark.parametrize("private,total", [(True, 10), (False, 0)])
+def test_private_and_empty_feeds_skip_embed(patch_get, private, total):
+    payload = _profile_payload()
+    user = payload["data"]["user"]
+    user.update(is_private=private, edge_owner_to_timeline_media={"edges": [], "count": total})
+
+    def factory(url, kwargs):
+        assert url == instagram.WEB_PROFILE
+        return FakeResponse(_json=payload)
+
+    patch_get(instagram, factory)
+    assert instagram.profile("@instagram")["recent_posts"] == []
+
+
+def _grid_page(private=False):
+    account = {
+        "pk": "123", "username": "club", "is_private": private,
+        "follower_count": 13456, "bio_links": [{"url": "https://example.com/club"}],
+    }
+    pinned = {"media_type": 2, "code": "pin", "display_uri": "https://img/pin.jpg"}
+    joint = {
+        "media_type": 1, "code": "AbC_123", "user": {"username": "collaborator"},
+        "display_uri": "https://img/joint.jpg", "caption": {"text": "In the grid"},
+    }
+    grid = {
+        "pk": "123",
+        "polaris_ordered_timeline_connection": {
+            "edges": [{"node": n} for n in (pinned, joint, pinned)]
+        },
+    }
+    other = {
+        "pk": "456", "polaris_ordered_timeline_connection": {"edges": [{"node": {"code": "wrong"}}]},
+    }
+    return (
+        '<meta property="og:title" content="Club (@club) • Instagram">'
+        '<meta property="og:description" content="13K Followers, 17 Posts">'
+        + "".join(
+            '<script type="application/json" data-sjs>'
+            + jsonlib.dumps({"data": {"xig_user_by_username": user}})
+            + "</script>" for user in [other, grid, account]
+        )
+    )
+
+
+def test_raw_grid_matches_account_preserves_order_and_enriches_by_code(patch_get):
+    def factory(url, kwargs):
+        if url == "https://www.instagram.com/club/":
+            assert kwargs["headers"]["Accept"] == "text/html"
+            assert "X-IG-App-ID" not in kwargs["headers"]
+            return FakeResponse(text=_grid_page())
+        assert url == "https://www.instagram.com/club/embed/"
+        return FakeResponse(text=_embed_page("club"))
+
+    patch_get(instagram, factory)
+    data = instagram.profile("instagram.com/club/")
+    assert data["id"] == "123" and data["source"] == "profile+embed"
+    assert data["followers"] == 13456 and data["count_labels"]["followers"] == "13K"
+    assert data["external_url"] == "https://example.com/club"
+    assert [p["shortcode"] for p in data["recent_posts"]] == ["pin", "AbC_123"]
+    pinned, joint = data["recent_posts"]
+    assert pinned["is_video"] and pinned["likes"] is None
+    assert joint["caption"] == "In the grid" and joint["author"] == "collaborator"
+    assert joint["likes"] == 54 and joint["display_url"] == "https://img/joint.jpg"
+
+
+def test_public_grid_still_works_without_embed(patch_get):
+    def factory(url, kwargs):
+        if url.endswith("/embed/"):
+            raise FetchError(url, 404)
+        return FakeResponse(text=_grid_page())
+
+    patch_get(instagram, factory)
+    data = instagram.profile("https://www.instagram.com/club/")
+    assert data["source"] == "profile" and len(data["recent_posts"]) == 2
+
+
+def test_private_profile_does_not_expose_grid(patch_get):
+    def factory(url, kwargs):
+        assert url == "https://www.instagram.com/club/"
+        return FakeResponse(text=_grid_page(private=True))
+
+    patch_get(instagram, factory)
+    assert instagram.profile("https://www.instagram.com/club/")["recent_posts"] == []

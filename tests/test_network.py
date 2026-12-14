@@ -65,10 +65,15 @@ def ig_profile_data():
 
 def test_instagram_profile_live(ig_profile_data):
     assert ig_profile_data["username"] == "instagram"
-    assert ig_profile_data["is_verified"] is True
     assert isinstance(ig_profile_data["followers"], int)
     assert ig_profile_data["followers"] > 100_000_000
     assert isinstance(ig_profile_data["recent_posts"], list)
+    if ig_profile_data.get("source") == "og":
+        assert ig_profile_data["count_labels"]["followers"]
+        assert ig_profile_data["recent_posts"] == []
+        assert ig_profile_data["is_verified"] is None
+        return
+    assert ig_profile_data["is_verified"] is True
     assert ig_profile_data["recent_posts"], "expected at least one recent post"
     # New: every recent post should carry a display_url, and at least one
     # post in the feed has either a video_url or carousel children.
@@ -79,6 +84,18 @@ def test_instagram_profile_live(ig_profile_data):
         p.get("video_url") or p.get("children") for p in ig_profile_data["recent_posts"]
     )
     assert has_rich_media, "expected at least one video or carousel in @instagram's feed"
+
+
+def test_instagram_profile_url_live():
+    try:
+        data = instagram.profile("https://www.instagram.com/associazione.sud/")
+    except FetchError as exc:
+        _skip_on_transient(exc)
+    assert data["username"] == "associazione.sud"
+    assert data["recent_posts"], "expected the public profile to expose recent posts"
+    for post in data["recent_posts"]:
+        assert post["url"] == f"https://www.instagram.com/p/{post['shortcode']}/"
+        assert post["display_url"].startswith("https://")
 
 
 def test_instagram_post_live(ig_profile_data):
