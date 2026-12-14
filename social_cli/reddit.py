@@ -1,20 +1,20 @@
-"""Reddit lookups via public embed pages.
-
-Reddit no longer serves its normal pages to logged-out clients, but the embed
-pages it offers to third-party sites (``embed.reddit.com``) are still
-server-rendered HTML. They cover single posts and a subreddit's default feed.
-There is no embed for users, search, rules or comment threads.
-"""
+"""Reddit public embeds, search results, AI answers, and discussion pages."""
 
 from __future__ import annotations
 
 import json
 import re
+import time
+from datetime import datetime, timezone
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+
+from curl_cffi.requests.exceptions import RequestException
 
 from .http import FetchError, get
+from .reddit_browser import headless_page, reddit_page
 
 BASE_URL = "https://www.reddit.com"
 EMBED_URL = "https://embed.reddit.com"
@@ -164,6 +164,8 @@ def _count(node: _Node | None) -> int | None:
 
 def _body_text(node: _Node) -> str:
     def render(n: _Node, pre: bool) -> str:
+        if n.tag in {"script", "style", "template", "guides-source-pill"}:
+            return ""
         pre = pre or n.tag == "pre"
         out = []
         for child in n.children:
@@ -320,8 +322,12 @@ def posts(name: str, *, limit: int = 25) -> dict[str, Any]:
     return {"subreddit": sr, "count": len(items), "posts": items}
 
 
-def post(post_or_url: str) -> dict[str, Any]:
-    """Fetch a single post from its embed. Comment threads are not included."""
+def post(
+    post_or_url: str, *, include_comments: bool = False, limit: int = 25, browser: bool = False,
+) -> dict[str, Any]:
+    """Fetch a post from its embed and optionally load its visible discussion."""
+    if browser and not include_comments:
+        raise ValueError("Use --browser with --comments to render the discussion.")
     sr, post_id = _post_ref(post_or_url)
     page = _fetch(f"/r/{sr}/comments/{post_id}/")
     meta = _screenview(page).get("post") or {}
@@ -332,4 +338,358 @@ def post(post_or_url: str) -> dict[str, Any]:
     cta = container.find("a", data_testid="cta")
     match = re.search(r"View ([\d,]+) comment", cta.text()) if cta else None
     out["num_comments"] = int(match.group(1).replace(",", "")) if match else None
+    if include_comments:
+        discussion = comments(out["permalink"] or post_id, limit=limit, browser=browser)
+        out["comments"] = discussion["comments"]
+        if discussion["num_comments"] is not None:
+            out["num_comments"] = discussion["num_comments"]
     return out
+
+
+def comment(post_or_url: str, comment_id: str | None = None) -> dict[str, Any]:
+    """Fetch a single comment by permalink or post and comment IDs."""
+    sr, post_id = _post_ref(post_or_url)
+    if not comment_id:
+        parts = _parts(post_or_url)
+        if len(parts) >= 4 and parts[-4] == "comments":
+            comment_id = parts[-1]
+    cid = (comment_id or "").removeprefix("t1_")
+    if not re.fullmatch("[a-zA-Z0-9]+", cid):
+        raise ValueError("Provide a comment permalink or both POST_ID and COMMENT_ID.")
+    page = _fetch(f"/r/{sr}/comments/{post_id}/_/{cid}/")
+    meta = _screenview(page).get("comment") or {}
+    container = page.find(id="embed-container")
+    if not container or meta.get("id") != f"t1_{cid}" or meta.get("post_id") != f"t3_{post_id}":
+        raise RuntimeError(f"Comment {cid!r} was not found on post {post_id!r}.")
+    body = container.find(id=f"t1_{cid}-post-rtjson-content")
+    if not body:
+        raise RuntimeError(f"Comment {cid!r} has no visible body.")
+    author = container.find("a", data_testid="user-name")
+    link = container.find("a", data_testid="cta")
+    ts = meta.get("created_timestamp")
+    return {
+        "id": cid, "post_id": post_id, "author": author.text() if author else None,
+        "body": _body_text(body), "score": meta.get("score"),
+        "created_at": datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat() if ts else None,
+        "permalink": link.attrs.get("href", "").split("?")[0] if link else None,
+        "links": [a.attrs["href"] for a in body.find_all("a") if a.attrs.get("href")],
+    }
+
+
+def _web_page(
+    path: str, *, html: Path | None, browser: bool, answer: bool = False,
+) -> _Node:
+    if html is not None:
+        if browser:
+            raise ValueError("Choose either --html or --browser.")
+        return _parse(html.read_text(encoding="utf-8"))
+    url = BASE_URL + path
+    try:
+        if browser:
+            page = _parse(reddit_page(url, answer=answer))
+        else:
+            page = _parse(get(url, headers=_headers()).text)
+            title = page.find("title")
+            shell = title and title.text().lower() == "reddit"
+            pending_answer = (
+                answer and page.find("guides-response-container-streaming-ask-tab")
+                and not page.find(id="response-block")
+            )
+            if shell or pending_answer:
+                page = _parse(headless_page(url, answer=answer))
+    except FetchError as exc:
+        if exc.status in {401, 403}:
+            exc.hint = "Reddit requires access. Try --browser or --html with a saved page."
+        elif exc.status == 429:
+            exc.hint = "Reddit rate-limited this page. Try again later."
+        raise
+    title = page.find("title")
+    if title and title.text().lower() in {"reddit", "reddit - prove your humanity"}:
+        hint = "Save a verified page and use --html." if browser else "Try --browser or --html."
+        raise RuntimeError(f"Reddit returned a verification page. {hint}")
+    return page
+
+
+def _answer_preview(page: _Node) -> dict[str, Any] | None:
+    node = next((
+        div for div in page.find_all("div")
+        if "search-answers-preview-text" in div.attrs.get("class", "").split()
+    ), None)
+    if not node:
+        stream = page.find("search-answers-response-container-streaming")
+        node = stream.find(id="response-block") if stream else None
+    if not node:
+        return None
+    header = page.find(data_testid="sources-header")
+    text = _body_text(node)
+    if not text:
+        return None
+    return {
+        "text": text,
+        "source_label": header.text() if header else None,
+        "links_in_answer": [
+            urljoin(BASE_URL, a.attrs["href"]) for a in node.find_all("a") if a.attrs.get("href")
+        ],
+    }
+
+
+def _search_query(page: _Node) -> str | None:
+    ask = page.find("guides-response-container-streaming-ask-tab")
+    if ask and ask.attrs.get("question"):
+        return ask.attrs["question"]
+    for tracker in page.find_all("search-telemetry-tracker"):
+        data = _json_attr(tracker, "data-faceplate-tracking-context")
+        for key in ("search", "answers"):
+            query = (data.get(key) or {}).get("query")
+            if query:
+                return query
+    for link in page.find_all("a"):
+        url = urlparse(link.attrs.get("href", ""))
+        params = parse_qs(url.query)
+        if url.path == "/search/" and params.get("type") == ["all"]:
+            return params.get("q", [None])[0]
+    return None
+
+
+def _post_results(page: _Node) -> list[dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    for tracker in page.find_all("search-telemetry-tracker"):
+        data = _json_attr(tracker, "data-faceplate-tracking-context")
+        if (data.get("action_info") or {}).get("type") != "post":
+            continue
+        post_id = (data.get("post") or {}).get("id", "").removeprefix("t3_")
+        link = tracker.find("a", data_testid="post-title")
+        if not link or not re.fullmatch(r"[a-z0-9]+", post_id):
+            continue
+        path = urlparse(link.attrs.get("href", "")).path
+        match = re.fullmatch(r"/r/([A-Za-z0-9_]+)/comments/([a-z0-9]+)(?:/[^/]*)?/?", path)
+        if not match or match[2] != post_id:
+            continue
+        search = data.get("search") or {}
+        results[post_id] = {
+            "id": post_id, "title": link.text(), "subreddit": match[1],
+            "permalink": BASE_URL + path, "snippet": search.get("snippet"),
+            "snippet_id": search.get("snippet_id"),
+        }
+
+    for unit in page.find_all(data_testid="sdui-post-unit"):
+        title = unit.find("a", data_testid="post-title-text")
+        if not title:
+            continue
+        item = results.get(title.attrs.get("id", "").removeprefix("search-post-title-t3_"))
+        if not item:
+            continue
+        date = unit.find("faceplate-timeago")
+        row = unit.find(data_testid="search-counter-row")
+        counts = [n.attrs.get("number", "") for n in row.find_all("faceplate-number")] if row else []
+        if len(counts) == 2 and all(re.fullmatch(r"-?\d+", n) for n in counts):
+            item["score"], item["num_comments"] = map(int, counts)
+        if date:
+            item["created_at"] = date.attrs.get("ts")
+    return list(results.values())
+
+
+def _comment_results(page: _Node) -> list[dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    for unit in page.find_all(data_testid="search-sdui-comment-unit"):
+        content = unit.find(data_testid="search-comment-content")
+        if not content:
+            continue
+        tracker = content.find("search-telemetry-tracker")
+        data = _json_attr(tracker, "data-faceplate-tracking-context")
+        meta = data.get("comment") or {}
+        cid = meta.get("id", "").removeprefix("t1_")
+        post_id = meta.get("post_id", "").removeprefix("t3_")
+        if not re.fullmatch("[a-z0-9]+", cid) or not re.fullmatch("[a-z0-9]+", post_id):
+            continue
+        body = content.find(id=f"search-comment-t1_{cid}-post-rtjson-content")
+        link = tracker.find("a") if tracker else None
+        author = content.find("a")
+        date = content.find("faceplate-timeago")
+        results[cid] = {
+            "id": cid, "post_id": post_id, "parent_id": meta.get("parent_id"),
+            "title": (data.get("post") or {}).get("title"),
+            "subreddit": (data.get("subreddit") or {}).get("name"),
+            "author": author.text() if author else None,
+            "created_at": date.attrs.get("ts") if date else None, "score": _count(content),
+            "permalink": urljoin(BASE_URL, link.attrs["href"]) if link and link.attrs.get("href") else None,
+            "body": _body_text(body) if body else None,
+        }
+    return list(results.values())
+
+
+def _search_page(
+    query: str | None, kind: str, html: Path | None, browser: bool,
+) -> tuple[str | None, _Node]:
+    query = (query or "").strip()
+    if not query and html is None:
+        raise ValueError("Provide a search query or --html with a saved page.")
+    path = "/search/?" + urlencode({"q": query, "type": kind})
+    page = _web_page(path, html=html, browser=browser, answer=kind == "ai_search")
+    actual = _search_query(page)
+    if query and actual and query.casefold() != actual.casefold():
+        raise ValueError("The page's query does not match the requested search.")
+    return actual or query or None, page
+
+
+def _expand_results(data: dict[str, Any]) -> None:
+    posts_by_id: dict[str, dict[str, Any]] = {}
+    for item in data.get("posts", []) + data.get("comments", []):
+        post_id = item.get("post_id", item["id"])
+        snippet = item.get("snippet_id") or ""
+        cid = item["id"] if "post_id" in item else None
+        if isinstance(snippet, str) and re.fullmatch("t1_[a-z0-9]+", snippet):
+            cid = snippet[3:]
+        for key in ("post", "comment"):
+            if key == "comment" and not cid:
+                continue
+            if key == "post" and post_id in posts_by_id:
+                item[key] = posts_by_id[post_id]
+                continue
+            try:
+                if key == "post":
+                    item[key] = posts_by_id[post_id] = post(post_id)
+                else:
+                    item[key] = comment(post_id, cid)
+            except (RuntimeError, ValueError, RequestException) as exc:
+                item[key + "_error"] = str(exc)
+                if getattr(exc, "status", None) in {403, 429}:
+                    data["expansion_stopped"] = str(exc)
+                    return
+            time.sleep(0.5)
+
+
+def search(
+    query: str | None = None, *, kind: str = "all", limit: int = 25,
+    expand: bool = False, html: Path | None = None, browser: bool = False,
+) -> dict[str, Any]:
+    """Read one rendered page. Keep search snippets separate from AI citations."""
+    if kind not in {"all", "posts", "comments"}:
+        raise ValueError("Search type must be all, posts, or comments.")
+    query, page = _search_page(query, kind, html, browser)
+    data: dict[str, Any] = {"query": query, "type": kind}
+    if kind in {"all", "posts"}:
+        data["posts"] = _post_results(page)[:limit]
+    if kind in {"all", "comments"}:
+        remaining = limit - len(data.get("posts", []))
+        data["comments"] = _comment_results(page)[:remaining]
+    if kind == "all":
+        data["answer_preview"] = _answer_preview(page)
+    data["count"] = len(data.get("posts", [])) + len(data.get("comments", []))
+    if not data["count"] and not data.get("answer_preview"):
+        raise RuntimeError("No matching search results found. Check the tab or try --browser or --html.")
+    if expand:
+        _expand_results(data)
+    return data
+
+
+def answers(
+    query: str | None = None, *, html: Path | None = None, browser: bool = False,
+) -> dict[str, Any]:
+    """Extract native Reddit Ask responses or cached All-tab answer previews."""
+    query, page = _search_page(query, "ai_search", html, browser)
+    block = page.find(id="response-block")
+    if not block or page.find("search-answers-response-container-streaming"):
+        preview = _answer_preview(page)
+        if preview:
+            return {"query": query, "mode": "preview", **preview}
+        raise RuntimeError("No Reddit AI answer found. Try --browser or save the loaded Ask tab with --html.")
+
+    # The answer also contains a localized header and community recommendation cards.
+    body = block.find("div", dir="auto") or block
+    text_blocks = []
+    for node in body.children:
+        if not isinstance(node, _Node):
+            continue
+        if node.tag in _BLOCK_TAGS and node.tag != "div":
+            text_blocks.append(_body_text(node))
+        elif node.tag == "guides-post-collection":
+            link = node.find("a")
+            if link and "/comments/" in link.attrs.get("href", ""):
+                text_blocks.append(urljoin(BASE_URL, link.attrs["href"]))
+        elif node.tag == "div":
+            # Use canonical community names instead of localized membership buttons.
+            for card in node.find_all("guides-subreddit-card"):
+                link = card.find("a")
+                if link:
+                    community = urlparse(link.attrs.get("href", "")).path.strip("/")
+                    if community.startswith("r/"):
+                        text_blocks.append(community)
+    text = "\n\n".join(filter(None, text_blocks))
+    if not text:
+        raise RuntimeError("The AI answer hasn't loaded. Save the finished Ask page and use --html.")
+    citations = [
+        {"text": a.text(), "url": urljoin(BASE_URL, a.attrs["href"])}
+        for a in body.find_all("a") if a.text() and "/comments/" in a.attrs.get("href", "")
+    ]
+    sources = page.find("guides-post-list")
+    posts = [
+        urljoin(BASE_URL, a.attrs["href"])
+        for a in sources.find_all("a") if "/comments/" in a.attrs.get("href", "")
+    ] if sources else []
+    if sources and not posts:
+        # Source links are populated asynchronously from this ordered list of IDs.
+        try:
+            ids = json.loads(sources.attrs.get("post-ids", "[]"))
+        except json.JSONDecodeError:
+            ids = []
+        if isinstance(ids, list):
+            posts = [f"{BASE_URL}/comments/{pid[3:]}/" for pid in ids
+                     if isinstance(pid, str) and re.fullmatch("t3_[a-z0-9]+", pid)]
+    return {"query": query, "mode": "ask", "text": text, "citations": citations, "source_posts": posts}
+
+
+def comments(
+    post_or_url: str | None = None, *, limit: int = 25,
+    html: Path | None = None, browser: bool = False,
+) -> dict[str, Any]:
+    """Read visible thread comments in page order, preserving parent IDs and depths."""
+    if not post_or_url and html is None:
+        raise ValueError("Provide a post ID, URL, or --html with a saved discussion.")
+    post_id = _post_ref(post_or_url)[1] if post_or_url else None
+    path = f"/comments/{post_id}/"
+    if browser and html is None:
+        # Chrome redirects short links. Resolve bare IDs before opening the tab.
+        path = urlparse(post_or_url).path
+        if not re.fullmatch(r"/r/[A-Za-z0-9_]+/comments/[A-Za-z0-9]+/[^/]+/?", path):
+            path = urlparse(post(post_id)["permalink"]).path
+        path = path.rstrip("/") + "/"
+    page = _web_page(path, html=html, browser=browser)
+    thread = page.find("shreddit-post")
+    actual = thread.attrs.get("id", "").removeprefix("t3_") if thread else ""
+    if post_id and actual and post_id != actual:
+        raise ValueError("The discussion page does not match the requested post.")
+    post_id = post_id or actual
+    items: dict[str, dict[str, Any]] = {}
+    for node in page.find_all("shreddit-comment"):
+        attrs = node.attrs
+        current = attrs.get("postid", "").removeprefix("t3_")
+        post_id = post_id or current
+        if current and current != post_id:
+            continue
+        fullname = attrs.get("thingid", "")
+        if not re.fullmatch("t1_[a-z0-9]+", fullname):
+            continue
+        body = node.find(id=f"{fullname}-post-rtjson-content") or node.find(
+            id=f"{fullname}-comment-rtjson-content"
+        )
+        score = attrs.get("score", "")
+        depth = attrs.get("depth", "")
+        permalink = attrs.get("permalink", "")
+        items[fullname] = {
+            "id": fullname[3:], "post_id": post_id, "parent_id": attrs.get("parentid") or f"t3_{post_id}",
+            "depth": int(depth) if depth.isdigit() else None,
+            "author": attrs.get("author"), "created_at": attrs.get("created"),
+            "score": int(score) if re.fullmatch(r"-?\d+", score) else None,
+            "permalink": BASE_URL + permalink if permalink.startswith("/") else permalink or None,
+            "body": _body_text(body) if body else None,
+        }
+        if len(items) >= limit:
+            break
+    total = thread.attrs.get("comment-count", "") if thread else ""
+    if not items and total != "0":
+        raise RuntimeError("No comments were loaded. Use --browser or --html with a saved discussion page.")
+    return {
+        "post_id": post_id, "count": len(items), "num_comments": int(total) if total.isdigit() else None,
+        "comments": list(items.values()),
+    }

@@ -10,8 +10,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Enables Playwright-backed scroll pagination for FB photos/videos and IG feed.
-# After `pip install '.[browser]'`, run `playwright install chromium`.
+# Playwright rendering: install chromium for Facebook or webkit for Reddit.
 browser = ["playwright>=1.40"]
 
 [project.scripts]

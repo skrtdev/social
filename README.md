@@ -7,10 +7,9 @@ info from **X / Twitter**, **Instagram**, **Threads**, **Facebook**,
 [curl_cffi](https://github.com/yifeikong/curl_cffi) (impersonates a real Chrome
 to slip past basic anti-bot filters).
 
-No API keys required — everything goes through the platforms' public
-embed / OpenGraph surfaces. That means the data is shallower than
-what the official Graph / X / Reddit APIs return, but you can run it with zero
-setup.
+No API keys required. By default the CLI reads public pages and embeds.
+On macOS, Reddit search, answers, and comments can also use Chrome to render
+pages that require JavaScript or browser verification.
 
 ## Install
 
@@ -90,7 +89,15 @@ social linkedin search "openai" --type companies
 social reddit subreddit python
 social reddit posts python --limit 10
 social reddit post z1c9z
+social reddit post 1wvm5lh --comments -n 10 -j
 social reddit post https://www.reddit.com/r/python/comments/...
+social reddit search "studying in italy"
+social reddit search "student housing" --type posts --expand -n 5
+social reddit search "student housing" --type comments -n 5
+social reddit answers "How do students find housing in Italy?" -j
+social reddit comments 1wvm5lh -n 50 -j
+social reddit comment 1wvm5lh pdczof2
+social reddit comment https://www.reddit.com/r/StudyInItaly/comments/1wvm5lh/comment/pdczof2/
 
 # TikTok
 social tiktok profile scout2015
@@ -100,6 +107,54 @@ social tiktok video 6718335390845095173       # bare video ID
 ```
 
 Add `--json` / `-j` to any command for raw JSON instead of the rich table.
+
+### Reddit search, answers and discussions
+
+The CLI tries HTTP first. When Reddit needs JavaScript, search, answers,
+and discussions automatically render in an isolated headless Playwright
+WebKit session. Each command discards its temporary profile on exit.
+Install WebKit once in the project's virtual environment.
+
+```bash
+.venv/bin/pip install -e '.[browser]'
+.venv/bin/python -m playwright install webkit
+```
+
+Subreddit feeds, individual posts without replies, and single comments
+use public embeds and don't need Playwright. Reddit may translate content
+according to the browser locale or limit AI questions.
+
+If Reddit asks for verification, `--browser` on macOS uses your current
+Chrome session, including any signed-in Reddit account. The CLI opens a new
+tab, reads a temporary complete webpage and removes the temporary files.
+It closes the tab if it still points to the requested page. macOS may ask
+for Automation permission. This mode works without Playwright.
+
+You can also use Chrome's **Save Page As → Webpage, Complete** on any
+platform after the results appear. Pass the HTML
+file itself. The accompanying assets directory is optional.
+
+```bash
+social reddit search --html search.html -j
+social reddit answers --html ask.html -j
+social reddit search --type comments --html comment-search.html -j
+social reddit comments --html discussion.html -n 100 -j
+```
+
+- `search` reads the All tab by default, including the AI preview when
+  present. Use `--type posts` or `--type comments` for the corresponding tab.
+  `--expand` fetches full posts and matched comments from public embeds, even
+  with `--html`. Without expansion, importing HTML is offline.
+- `answers` reads Reddit's own Ask response, linked quotes and source posts.
+  A saved All page yields `mode: preview`. Search results are separate from
+  citations and the preview may have no source links.
+- `comments` lists the loaded thread in page order, including nested replies.
+  Each entry has a bare ID, a prefixed parent ID (`t1_` comment or `t3_` post)
+  and depth when available. Deleted entries can have a null body. `count`
+  is the number returned and `num_comments` is the post's reported total.
+  `comment` fetches one specific comment by URL or a pair of IDs without Chrome.
+- `--limit` caps results already on the page. To include more, expand replies
+  or scroll the results in Chrome before saving and using `--html`.
 
 ## What you get back
 
@@ -152,9 +207,10 @@ search pages for people, companies/businesses, schools, posts, and jobs.
 page, and `company-posts` extracts public company activity links when LinkedIn
 does not redirect that page to sign-in.
 
-**Reddit** — read from the public embed pages: a subreddit's name, icon and
-weekly activity; the posts in its default feed; and single posts with text,
-score, comment count, images and video (MP4 / HLS).
+**Reddit** — public embeds provide subreddit metadata, the default feed,
+individual comments and posts with text, score, comment count, images and
+video (MP4 / HLS). Rendered web pages provide search results, AI answers
+and visible discussion threads.
 
 **TikTok** — creator profiles through public embed pages: handle, nickname,
 bio/signature, verification state, follower/following/like/video counts, avatar
@@ -167,7 +223,7 @@ with description, author stats, play count, covers, and a signed MP4 URL.
 
 ## Caveats
 
-These are all unauthenticated, public-only paths:
+The default HTTP paths are unauthenticated:
 
 - **X** rate-limits the syndication endpoint aggressively per-IP.
 - **Instagram** sometimes serves `_a=1` JSON, sometimes only OpenGraph; both
@@ -180,16 +236,15 @@ These are all unauthenticated, public-only paths:
 - **LinkedIn** gates most non-job data behind sign-in. Jobs are the richest
   logged-out surface; profiles, businesses, posts, and search return whatever
   public metadata LinkedIn renders.
-- **Reddit** blocks its normal pages and `.json` for logged-out clients, so only
-  what embeds show is available: no users, search, rules or comment threads, and
-  the feed cannot be sorted or paged.
+- **Reddit** may require verification or limit AI questions. Search and
+  comments cover the loaded page. Subreddit embeds cannot be sorted or paged.
 - **TikTok** login-gates normal profile/video pages and client-renders video
   embeds; this CLI uses the public creator embed plus official oEmbed, so
   single-video data is thin and direct media URLs are signed and expire.
 
 For real volume or richer fields (private accounts, full timelines, official
-Threads account data, native MP4 URLs on FB videos, Reddit comments
-and search, non-expiring TikTok media URLs), use the official APIs with a token.
+Threads account data, native MP4 URLs on FB videos,
+non-expiring TikTok media URLs), use the official APIs with a token.
 
 ## Development
 

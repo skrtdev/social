@@ -38,10 +38,10 @@ _ROOT_HELP = """\
 Fetch public profile and post info from X, Instagram, Threads, Facebook,
 LinkedIn, Reddit, and TikTok.
 
-Uses each platform's public, unauthenticated endpoints (X syndication,
+Uses each platform's public endpoints (X syndication,
 Instagram web_profile_info / OpenGraph, Threads web-rendered Relay /
 OpenGraph, Facebook OpenGraph, LinkedIn logged-out pages / guest jobs, Reddit
-embeds, TikTok embeds / oEmbed). No API keys required — but data is limited to
+embeds and web pages, TikTok embeds / oEmbed). No API keys required — but data is limited to
 what those surfaces expose, and the platforms rate-limit aggressively.
 
 Examples:
@@ -65,6 +65,9 @@ Examples:
   social linkedin search "openai" --type companies
   social reddit subreddit python
   social reddit posts python --limit 10
+  social reddit search "studying in italy"
+  social reddit answers --html search.html
+  social reddit comments 1wvm5lh
   social reddit post https://www.reddit.com/r/python/comments/...
   social tiktok profile tiktok
   social tiktok videos tiktok --limit 10
@@ -76,7 +79,7 @@ Global flags:
 Listing commands:
   -n / --limit N  Cap the number of items returned (Threads tabs/search,
                   Facebook photos/videos, LinkedIn jobs/search, Reddit
-                  posts, TikTok videos).
+                  posts/search/comments, TikTok videos).
   -a / --all      Facebook photos/videos only: drive headless Chromium
                   (Playwright) to scroll for more than the server-rendered
                   first batch. Requires the optional \\[browser] extra:
@@ -152,13 +155,19 @@ sign-in gated.
 """
 
 _REDDIT_HELP = """\
-Reddit lookups via public embed pages (embed.reddit.com).
+Reddit lookups via public embeds, live pages, or saved HTML.
 
   subreddit  — name, icon, weekly visitors / contributions
   posts      — the subreddit's default feed, one page (no sorting or paging)
   post       — a single post: text, score, comment count, images, video
 
-Embeds do not cover users, search, rules or comment threads.
+  search     — search results, with an optional AI preview and expansion
+  answers    — Reddit’s AI answer when present
+  comment    — one comment by permalink or post and comment IDs
+  comments   — visible comments and replies from a discussion page
+
+Search, answers and discussions use headless Playwright WebKit when JavaScript
+is needed. Use --browser for your macOS Chrome session or --html for a saved page.
 """
 
 _TT_HELP = """\
@@ -873,6 +882,20 @@ def reddit_posts(
     )
 
 
+RedditHtmlOpt = typer.Option(
+    None, "--html", exists=True, dir_okay=False, readable=True,
+    help="Read a saved Reddit webpage instead of fetching it.",
+)
+RedditBrowserOpt = typer.Option(
+    False, "--browser", help="Use your Google Chrome session on macOS to render the page in a temporary tab.",
+)
+
+
+RedditCommentLimitOpt = typer.Option(
+    25, "--limit", "-n", min=1, help="Maximum comments including replies.",
+)
+
+
 @reddit_app.command("post")
 def reddit_post(
     post_or_url: str = typer.Argument(
@@ -880,19 +903,84 @@ def reddit_post(
         help="Post ID, t3_ fullname, or full Reddit comments URL.",
         metavar="POST_OR_URL",
     ),
+    comments: bool = typer.Option(False, "--comments", help="Include visible comments and replies."),
+    limit: int = RedditCommentLimitOpt,
+    browser: bool = RedditBrowserOpt,
     json: bool = JsonOpt,
 ) -> None:
     """Fetch a single Reddit post.
 
     Returns title, author, text, score, comment count, images and video URLs.
-    The comments themselves are not available.
+    Use social reddit comments to list visible replies.
 
     Examples:
 
       social reddit post z1c9z
+      social reddit post 1wvm5lh --comments -n 10
       social reddit post https://www.reddit.com/r/python/comments/... --json
     """
-    _run(reddit.post, post_or_url, json=json, title="Reddit post")
+    _run(
+        lambda: reddit.post(post_or_url, include_comments=comments, limit=limit, browser=browser),
+        json=json, title="Reddit post",
+    )
+
+
+@reddit_app.command("search")
+def reddit_search(
+    query: str | None = typer.Argument(None, help="Search query. Optional with --html."),
+    kind: str = typer.Option("all", "--type", "-t", help="all, posts, or comments."),
+    limit: int = typer.Option(25, "--limit", "-n", min=1, help="Maximum number of results."),
+    expand: bool = typer.Option(
+        False, "--expand", help="Fetch full posts and matched comments from public embeds.",
+    ),
+    html: Path | None = RedditHtmlOpt,
+    browser: bool = RedditBrowserOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """Search Reddit or parse a saved search results page."""
+    _run(
+        lambda: reddit.search(query, kind=kind, limit=limit, expand=expand, html=html, browser=browser),
+        json=json, title="Reddit search",
+    )
+
+
+@reddit_app.command("answers")
+def reddit_answers(
+    query: str | None = typer.Argument(None, help="Question. Optional with --html."),
+    html: Path | None = RedditHtmlOpt,
+    browser: bool = RedditBrowserOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """Read Reddit's AI answer from search results. No external AI provider is used."""
+    _run(
+        lambda: reddit.answers(query, html=html, browser=browser),
+        json=json, title="Reddit AI answer",
+    )
+
+
+@reddit_app.command("comment")
+def reddit_comment(
+    post_or_url: str = typer.Argument(..., help="Comment permalink or post ID."),
+    comment_id: str | None = typer.Argument(None, help="Comment ID, optionally prefixed with t1_."),
+    json: bool = JsonOpt,
+) -> None:
+    """Fetch one public comment from a Reddit embed."""
+    _run(reddit.comment, post_or_url, comment_id, json=json, title="Reddit comment")
+
+
+@reddit_app.command("comments")
+def reddit_comments(
+    post_or_url: str | None = typer.Argument(None, help="Post ID or URL. Optional with --html."),
+    limit: int = RedditCommentLimitOpt,
+    html: Path | None = RedditHtmlOpt,
+    browser: bool = RedditBrowserOpt,
+    json: bool = JsonOpt,
+) -> None:
+    """List visible comments and replies from a Reddit post."""
+    _run(
+        lambda: reddit.comments(post_or_url, limit=limit, html=html, browser=browser),
+        json=json, title="Reddit comments",
+    )
 
 
 @tt_app.command("profile")
